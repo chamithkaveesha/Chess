@@ -1,0 +1,8 @@
+.git
+.github
+.env
+*.pdf
+deploy
+loadtest
+web
+README.md

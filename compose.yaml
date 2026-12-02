@@ -1,0 +1,4 @@
+# Lets `docker compose up` work from the repo root.
+# The stack itself is defined in deploy/docker-compose.yml.
+include:
+  - deploy/docker-compose.yml

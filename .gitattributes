@@ -1,0 +1,6 @@
+# Keep LF line endings in the repo so gofmt, shell scripts and Docker builds
+# behave the same on Windows and in CI.
+* text=auto eol=lf
+
+*.pdf binary
+*.png binary
