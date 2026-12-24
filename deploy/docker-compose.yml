@@ -1,8 +1,9 @@
 # Local stack. Run from the repo root with `docker compose up --build`
 # (the root compose.yaml includes this file).
 #
-# For now: one server, Postgres, Redis. Planned: 3 server replicas
-# behind Nginx, an engine worker, Prometheus and Grafana.
+# Nginx on http://localhost:8080 serves the web client and passes connections
+# on to 3 game servers, which share Redis and Postgres. Planned: an engine
+# worker, Prometheus and Grafana.
 name: chess
 
 services:
@@ -49,19 +50,28 @@ services:
     build:
       context: ..
       target: server
+    deploy:
+      replicas: 3
     environment:
       DATABASE_URL: postgres://chess:chess@postgres:5432/chess?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: debug
-      # Signs guest tokens. This default is for local use only.
+      # Signs guest tokens, so all servers need the same one. This default is for local use only.
       AUTH_SECRET: ${AUTH_SECRET:-local-development-secret-do-not-deploy}
-    ports:
-      - "8080:8080"
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+
+  web:
+    build:
+      context: ..
+      target: web
+    ports:
+      - "8080:80"
+    depends_on:
+      - server
 
 volumes:
   pgdata:

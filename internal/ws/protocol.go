@@ -1,7 +1,9 @@
 package ws
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
@@ -46,9 +48,14 @@ func (e clientError) Error() string { return e.message }
 
 // toClientError hides the details of errors that are not the player's doing.
 func toClientError(err error) clientError {
+	if ce, ok := errors.AsType[clientError](err); ok {
+		return ce
+	}
 	switch {
 	case errors.Is(err, store.ErrPlaying):
 		return clientError{codeAlreadyPlaying, "one of the players is already in a game"}
+	case errors.Is(err, store.ErrNoInvite):
+		return clientError{codeGameNotFound, "this game has already started or no longer exists"}
 	case errors.Is(err, game.ErrIllegalMove):
 		return clientError{codeIllegalMove, err.Error()}
 	case errors.Is(err, game.ErrNotYourTurn):
@@ -59,6 +66,10 @@ func toClientError(err error) clientError {
 		return clientError{codeGameOver, "you are not playing this game, or it is over"}
 	}
 	return clientError{codeInternal, "something went wrong, try again"}
+}
+
+func newErrorMessage(e clientError) errorMessage {
+	return errorMessage{Type: "error", Code: e.code, Message: e.message}
 }
 
 type userInfo struct {
@@ -140,10 +151,9 @@ type moved struct {
 type gameOver struct {
 	Type string `json:"type"`
 	position
-	Result string `json:"result"` // "1-0", "0-1" or "1/2-1/2"
-	Reason string `json:"reason"`
-	// Ratings is missing if the result could not be saved.
-	Ratings *ratingChanges `json:"ratings,omitempty"`
+	Result  string        `json:"result"` // "1-0", "0-1" or "1/2-1/2"
+	Reason  string        `json:"reason"`
+	Ratings ratingChanges `json:"ratings"`
 }
 
 type ratingChanges struct {
@@ -161,4 +171,59 @@ func colorName(s clock.Side) string {
 		return "black"
 	}
 	return "white"
+}
+
+// command is what a player's server sends to the owner of the game.
+type command struct {
+	Kind    string `json:"kind"` // sync, move or resign
+	GameID  string `json:"game_id"`
+	UserID  string `json:"user_id"`
+	Session string `json:"session"`
+	Seq     int    `json:"seq"` // tells the commands of a session apart
+	Ply     int    `json:"ply,omitempty"`
+	UCI     string `json:"uci,omitempty"`
+}
+
+// envelope is what travels to a player's servers on the player's channel.
+type envelope struct {
+	Messages []json.RawMessage `json:"messages"` // for the client, in order
+
+	// Set if this answers one session's command; only that session gets it.
+	Session string `json:"session,omitempty"`
+	Seq     int    `json:"seq,omitempty"`
+
+	// Set for news about a game: they answer a move up to this ply, and
+	// everything if the game is over.
+	GameID string `json:"game_id,omitempty"`
+	Ply    int    `json:"ply,omitempty"`
+	Over   bool   `json:"over,omitempty"`
+}
+
+// answers reports whether the envelope means that c needs no retry.
+func (e envelope) answers(c command) bool {
+	if e.Session != "" {
+		return e.Seq == c.Seq
+	}
+	return e.GameID == c.GameID && (e.Over || c.Kind == "move" && e.Ply >= c.Ply)
+}
+
+func newEnvelope(msgs ...any) envelope {
+	var e envelope
+	for _, m := range msgs {
+		e.Messages = append(e.Messages, encode(m))
+	}
+	return e
+}
+
+// to addresses the envelope to a player.
+func (e envelope) to(userID string) store.Message {
+	return store.Message{Channel: store.ChannelUser(userID), Payload: encode(e)}
+}
+
+func encode(msg any) []byte {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		panic(fmt.Sprintf("ws: encode %T: %v", msg, err)) // only our own types get here
+	}
+	return b
 }

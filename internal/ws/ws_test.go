@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -19,45 +20,90 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testenv.Main(m)) }
 
+const testServers = 3
+
+// env is three servers that share one PostgreSQL and one Redis. Every new
+// connection goes to the next server, so two players are always on different
+// ones.
 type env struct {
-	t      *testing.T
-	hub    *Hub
-	db     *store.DB
-	live   *store.Live
-	rdb    *redis.Client
-	signer *auth.Signer
-	srv    *httptest.Server
-	users  map[string]store.User // by the short name used in the test
+	t       *testing.T
+	db      *store.DB
+	rdb     *redis.Client
+	signer  *auth.Signer
+	initial time.Duration
+	servers []*server // nil for a stopped one
+	next    int
+	users   map[string]store.User // by the short name used in the test
+}
+
+type server struct {
+	hub  *Hub
+	live *store.Live
+	http *httptest.Server
 }
 
 func newEnv(t *testing.T) *env { return newEnvWith(t, 5*time.Minute) }
 
 func newEnvWith(t *testing.T, initial time.Duration) *env {
 	t.Helper()
-	db, live, rdb := testenv.Open(t)
+	db, rdb := testenv.Open(t)
 	signer, err := auth.NewSigner(strings.Repeat("s", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, db: db, live: live, rdb: rdb, signer: signer, users: map[string]store.User{}}
-	e.startServer(initial)
-	t.Cleanup(e.stopServer)
+	e := &env{
+		t: t, db: db, rdb: rdb, signer: signer, initial: initial,
+		servers: make([]*server, testServers), users: map[string]store.User{},
+	}
+	e.startAll()
+	t.Cleanup(e.stopAll)
 	return e
 }
 
-func (e *env) startServer(initial time.Duration) {
-	e.t.Helper()
-	e.hub = NewHub(e.db, e.live, e.signer)
-	e.hub.timeControls["5+0"] = initial
-	if err := e.hub.Start(e.t.Context()); err != nil {
-		e.t.Fatal(err)
+func (e *env) startAll() {
+	for i := range e.servers {
+		live := store.NewLive(e.rdb, fmt.Sprintf("server-%d", i+1))
+		live.OwnerTTL = 2 * time.Second
+		hub := NewHub(e.db, live, e.signer)
+		hub.timeControls["5+0"] = e.initial
+		hub.Start()
+		e.servers[i] = &server{hub: hub, live: live, http: httptest.NewServer(hub)}
 	}
-	e.srv = httptest.NewServer(e.hub)
 }
 
-func (e *env) stopServer() {
-	e.hub.Close()
-	e.srv.Close()
+func (e *env) stopAll() {
+	for i := range e.servers {
+		e.stop(i)
+	}
+}
+
+func (e *env) stop(i int) {
+	if s := e.servers[i]; s != nil {
+		s.hub.Close()
+		s.http.Close()
+		e.servers[i] = nil
+	}
+}
+
+// owner returns the index of the server that runs the game.
+func (e *env) owner(gameID string) int {
+	e.t.Helper()
+	for range 500 {
+		for i, s := range e.servers {
+			if s == nil {
+				continue
+			}
+			s.hub.mu.Lock()
+			g := s.hub.games[gameID]
+			s.hub.mu.Unlock()
+			if g != nil {
+				return i
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatal("no server runs the game")
+	return 0
 }
 
 // user returns the user for a short name, creating them on first use.
@@ -77,18 +123,24 @@ func (e *env) user(name string) store.User {
 type msg = map[string]any
 
 type client struct {
-	t    *testing.T
-	conn *websocket.Conn
+	t      *testing.T
+	conn   *websocket.Conn
+	server int
 }
 
 func (e *env) dial() *client {
 	e.t.Helper()
-	conn, _, err := websocket.Dial(e.t.Context(), e.srv.URL, nil)
+	for e.servers[e.next%testServers] == nil {
+		e.next++
+	}
+	i := e.next % testServers
+	e.next++
+	conn, _, err := websocket.Dial(e.t.Context(), e.servers[i].http.URL, nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	e.t.Cleanup(func() { _ = conn.CloseNow() })
-	return &client{t: e.t, conn: conn}
+	return &client{t: e.t, conn: conn, server: i}
 }
 
 // login connects as a user and returns the welcome message.
@@ -125,6 +177,22 @@ func (c *client) wantError(code string) {
 	c.t.Helper()
 	if m := c.want("error"); m["code"] != code {
 		c.t.Fatalf("got error %v, want %s", m["code"], code)
+	}
+}
+
+// until reads messages until one has the given type.
+func (c *client) until(typ string) msg {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(c.t.Context(), 15*time.Second)
+	defer cancel()
+	for {
+		var m msg
+		if err := wsjson.Read(ctx, c.conn, &m); err != nil {
+			c.t.Fatalf("waiting for %s: %v", typ, err)
+		}
+		if m["type"] == typ {
+			return m
+		}
 	}
 }
 
@@ -278,8 +346,9 @@ func TestInvites(t *testing.T) {
 
 func (e *env) waitOffline(user string) {
 	e.t.Helper()
+	live := store.NewLive(e.rdb, "test")
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if !e.hub.connected(e.user(user).ID) {
+		if on, err := live.Online(e.t.Context(), e.user(user).ID); err == nil && !on {
 			return
 		}
 	}
@@ -415,7 +484,7 @@ func TestStrangersCannotTouchAGame(t *testing.T) {
 	eve.wantError("game_over")
 }
 
-func TestGameSurvivesARestart(t *testing.T) {
+func TestGameSurvivesARestartOfEverything(t *testing.T) {
 	e := newEnv(t)
 	white, black, id := e.startGame()
 	white.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
@@ -423,9 +492,9 @@ func TestGameSurvivesARestart(t *testing.T) {
 	black.want("moved")
 
 	time.Sleep(300 * time.Millisecond) // Black is thinking
-	e.stopServer()
+	e.stopAll()
 	time.Sleep(500 * time.Millisecond) // nobody pays for the outage
-	e.startServer(5 * time.Minute)
+	e.startAll()
 
 	players := map[string]*client{}
 	for _, name := range []string{"alice", "bob"} {
@@ -443,21 +512,197 @@ func TestGameSurvivesARestart(t *testing.T) {
 		}
 	}
 	players["black"].send(msg{"type": "move", "game_id": id, "ply": 2, "uci": "e7e5"})
-	players["white"].want("moved")
+	players["white"].until("moved") // the new owner may have announced the game as well
 }
 
 func TestBrokenRecordDoesNotLockPlayersOut(t *testing.T) {
 	e := newEnv(t)
 	_, _, id := e.startGame()
-	e.stopServer()
+	e.stopAll()
 	if err := e.rdb.HSet(t.Context(), "game:"+id, "moves", "e2e5").Err(); err != nil {
 		t.Fatal(err)
 	}
-	e.startServer(5 * time.Minute)
+	e.startAll()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if e.rdb.Exists(t.Context(), "game:"+id).Val() == 0 {
+			break
+		}
+	}
 	alice, welcome := e.login("alice")
 	if welcome["game_id"] != nil {
 		t.Errorf("welcome has game %v, want none", welcome["game_id"])
 	}
 	alice.send(msg{"type": "create_game", "tc": "5+0"})
 	alice.want("created")
+}
+
+// play plays the moves from a ply on and checks that both players see each of
+// them exactly once and in order.
+func play(t *testing.T, white, black *client, id string, played int, moves ...string) {
+	t.Helper()
+	for i, uci := range moves {
+		ply := played + i + 1
+		mover := white
+		if ply%2 == 0 {
+			mover = black
+		}
+		mover.send(msg{"type": "move", "game_id": id, "ply": ply, "uci": uci})
+		for _, c := range []*client{white, black} {
+			if m := c.want("moved"); m["uci"] != uci || m["ply"] != float64(ply) {
+				t.Fatalf("got %v, want ply %d %s", m, ply, uci)
+			}
+		}
+	}
+}
+
+func TestAnotherServerTakesOverWhenTheOwnerStops(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	play(t, white, black, id, 0, "e2e4")
+
+	owner := e.owner(id)
+	stopped := time.Now()
+	e.stop(owner)
+
+	// Whoever was on that server connects again, to another one.
+	name := map[*client]string{white: "alice", black: "bob"}
+	if e.user("alice").ID != e.rdb.HGet(t.Context(), "game:"+id, "white_id").Val() {
+		name = map[*client]string{white: "bob", black: "alice"}
+	}
+	back := func(c *client) *client {
+		if c.server == owner {
+			c, _ = e.login(name[c])
+		}
+		if m := c.until("state"); m["ply"] != float64(1) {
+			t.Fatalf("unexpected state %v", m)
+		}
+		return c
+	}
+	white, black = back(white), back(black)
+	if took := time.Since(stopped); took > 5*time.Second {
+		t.Errorf("the takeover took %v", took)
+	}
+	black.send(msg{"type": "move", "game_id": id, "ply": 2, "uci": "e7e5"})
+	for _, c := range []*client{white, black} {
+		if m := c.until("moved"); m["uci"] != "e7e5" {
+			t.Errorf("got %v, want e7e5", m)
+		}
+	}
+}
+
+// The owner loses its lease without noticing, as if it had been paused. It must
+// not accept the move; the next owner gets it through the retry.
+func TestFormerOwnerCannotPlayOn(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	former := e.servers[e.owner(id)].hub
+	former.mu.Lock()
+	g := former.games[id]
+	former.mu.Unlock()
+
+	if err := e.rdb.Set(t.Context(), "game:"+id+":owner", "ghost", time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	white.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
+	for _, c := range []*client{white, black} {
+		// First the new owner's snapshot, still without the move.
+		if m := c.until("state"); m["ply"] != float64(0) {
+			t.Errorf("the former owner played on: %v", m)
+		}
+		if m := c.until("moved"); m["ply"] != float64(1) {
+			t.Errorf("got %v, want ply 1", m)
+		}
+	}
+	select {
+	case <-g.ctx.Done():
+	default:
+		t.Error("the former owner is still running the game")
+	}
+	play(t, white, black, id, 1, "e7e5", "g1f3")
+}
+
+// All servers lose their pub/sub connection, and with it possibly messages.
+func TestLostPubSubConnection(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	play(t, white, black, id, 0, "e2e4")
+	if err := e.rdb.ClientKillByFilter(t.Context(), "TYPE", "pubsub").Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*client{white, black} {
+		if m := c.want("welcome"); m["game_id"] != id {
+			t.Errorf("welcome has game %v, want %s", m["game_id"], id)
+		}
+		c.want("matched")
+		if m := c.want("state"); m["ply"] != float64(1) {
+			t.Errorf("unexpected state %v", m)
+		}
+	}
+	play(t, white, black, id, 1, "e7e5")
+}
+
+// A move that was applied but whose answer got lost is sent again. It must not
+// be played twice, and the player must learn the position.
+func TestRepeatedMoveIsAnsweredWithThePosition(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	play(t, white, black, id, 0, "e2e4")
+	white.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
+	white.want("matched")
+	if m := white.want("state"); m["ply"] != float64(1) {
+		t.Errorf("unexpected state %v", m)
+	}
+	play(t, white, black, id, 1, "e7e5") // Black heard nothing of it
+}
+
+func TestOnlyOneServerRunsTheMatchmaker(t *testing.T) {
+	e := newEnv(t)
+	leaders := func() (n int) {
+		for _, s := range e.servers {
+			if ok, err := s.live.Lead(t.Context()); err == nil && ok {
+				n++
+			}
+		}
+		return n
+	}
+	if n := leaders(); n != 1 {
+		t.Errorf("%d servers lead, want 1", n)
+	}
+}
+
+func TestManyGamesAtOnce(t *testing.T) {
+	e := newEnv(t)
+	const games = 15
+	var players []*client
+	for i := range 2 * games {
+		c, _ := e.login(fmt.Sprintf("p%d", i))
+		players = append(players, c)
+	}
+	for _, c := range players {
+		c.send(msg{"type": "find_game", "tc": "5+0"})
+	}
+	byGame := map[string][]*client{}
+	for _, c := range players {
+		c.want("searching")
+		m := c.want("matched")
+		c.want("state")
+		id := m["game_id"].(string)
+		if m["color"] == "white" {
+			byGame[id] = append([]*client{c}, byGame[id]...)
+		} else {
+			byGame[id] = append(byGame[id], c)
+		}
+	}
+	if len(byGame) != games {
+		t.Fatalf("%d games, want %d", len(byGame), games)
+	}
+	for id, pair := range byGame {
+		if len(pair) != 2 {
+			t.Fatalf("game %s has %d players", id, len(pair))
+		}
+		play(t, pair[0], pair[1], id, 0, "f2f3", "e7e5", "g2g4", "d8h4")
+		for _, c := range pair {
+			wantRatings(t, c.want("game_over"), 1184, 1216)
+		}
+	}
 }

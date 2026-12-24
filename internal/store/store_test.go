@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/chamithkaveesha/Chess/internal/store"
 	"github.com/chamithkaveesha/Chess/internal/testenv"
 )
@@ -32,7 +34,7 @@ func newUser(t *testing.T, db *store.DB) store.User {
 }
 
 func TestUsers(t *testing.T) {
-	db, _, _ := testenv.Open(t)
+	db, _ := testenv.Open(t)
 	u := newUser(t, db)
 	if u.Rating != 1200 {
 		t.Errorf("new user has rating %d, want 1200", u.Rating)
@@ -68,7 +70,7 @@ func wantRating(t *testing.T, db *store.DB, u store.User, want int) {
 }
 
 func TestFinishGameUpdatesRatingsOnce(t *testing.T) {
-	db, _, _ := testenv.Open(t)
+	db, _ := testenv.Open(t)
 	white, black := newUser(t, db), newUser(t, db)
 	g := finished(white, black, "0-1")
 	want := store.Ratings{WhiteBefore: 1200, WhiteAfter: 1184, BlackBefore: 1200, BlackAfter: 1216}
@@ -88,7 +90,7 @@ func TestFinishGameUpdatesRatingsOnce(t *testing.T) {
 }
 
 func TestFinishGameChangesNothingOnFailure(t *testing.T) {
-	db, _, _ := testenv.Open(t)
+	db, _ := testenv.Open(t)
 	white, black := newUser(t, db), newUser(t, db)
 
 	if _, err := db.FinishGame(t.Context(), finished(white, black, "*")); err == nil {
@@ -104,7 +106,7 @@ func TestFinishGameChangesNothingOnFailure(t *testing.T) {
 // The same two players finish games in both colours at once: the row locks
 // must not deadlock, and no update may be lost.
 func TestFinishGamesConcurrently(t *testing.T) {
-	db, _, _ := testenv.Open(t)
+	db, _ := testenv.Open(t)
 	a, b := newUser(t, db), newUser(t, db)
 	var wg sync.WaitGroup
 	for range 10 {
@@ -139,10 +141,33 @@ func liveGame(white, black string) store.LiveGame {
 	}
 }
 
+// server returns the store of one server, and Redis itself.
+func server(t *testing.T) (*store.Live, *redis.Client) {
+	t.Helper()
+	_, rdb := testenv.Open(t)
+	return store.NewLive(rdb, "s1"), rdb
+}
+
+// online connects players, as the queue drops everyone who is not.
+func online(t *testing.T, live *store.Live, users ...string) *store.Bus {
+	t.Helper()
+	bus := live.OpenBus(func(store.Message) {}, func(string) {})
+	t.Cleanup(bus.Close)
+	for _, u := range users {
+		if err := bus.Subscribe(t.Context(), store.ChannelUser(u)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bus
+}
+
+var noMessage = store.Message{Channel: "nobody"}
+
 func join(t *testing.T, live *store.Live, users ...string) {
 	t.Helper()
 	for _, u := range users {
-		if err := live.JoinQueue(t.Context(), "5+0", store.Waiting{UserID: u, Rating: 1200, Joined: time.UnixMilli(1000)}); err != nil {
+		w := store.Waiting{UserID: u, Rating: 1200, Joined: time.UnixMilli(1000)}
+		if err := live.JoinQueue(t.Context(), "5+0", w, noMessage); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -163,14 +188,21 @@ func queued(t *testing.T, live *store.Live) []string {
 }
 
 func TestLiveGameLifecycle(t *testing.T) {
-	_, live, rdb := testenv.Open(t)
+	live, rdb := server(t)
 	ctx := t.Context()
+	join(t, live, "w", "b")
 	g := liveGame("w", "b")
-	if err := live.StartGame(ctx, g, false); err != nil {
+	if err := live.StartGame(ctx, g, store.FromQueue); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := live.LoadGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
-		t.Fatalf("LoadGame = %+v, %v; want %+v", got, err, g)
+	if ids, err := live.UnownedGames(ctx); err != nil || !slices.Equal(ids, []string{g.ID}) {
+		t.Errorf("UnownedGames = %v, %v", ids, err)
+	}
+	if got, err := live.ClaimGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
+		t.Fatalf("ClaimGame = %+v, %v; want %+v", got, err, g)
+	}
+	if ids, err := live.UnownedGames(ctx); err != nil || len(ids) != 0 {
+		t.Errorf("UnownedGames = %v, %v after the claim", ids, err)
 	}
 
 	g.Position = store.LivePosition{
@@ -180,11 +212,11 @@ func TestLiveGameLifecycle(t *testing.T) {
 	if err := live.SavePosition(ctx, g.ID, g.Position); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := live.LoadGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
-		t.Fatalf("after a move LoadGame = %+v, %v; want %+v", got, err, g)
+	if err := live.ReleaseGame(ctx, g.ID); err != nil {
+		t.Fatal(err)
 	}
-	if ids, err := live.ActiveGames(ctx); err != nil || !slices.Equal(ids, []string{g.ID}) {
-		t.Errorf("ActiveGames = %v, %v", ids, err)
+	if got, err := live.ClaimGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
+		t.Fatalf("after a move ClaimGame = %+v, %v; want %+v", got, err, g)
 	}
 	if id, err := live.UserGame(ctx, "b"); err != nil || id != g.ID {
 		t.Errorf("UserGame = %q, %v; want %q", id, err, g.ID)
@@ -196,13 +228,14 @@ func TestLiveGameLifecycle(t *testing.T) {
 	if n := rdb.DBSize(ctx).Val(); n != 0 {
 		t.Errorf("%d keys left after the game: %v", n, rdb.Keys(ctx, "*").Val())
 	}
-	if _, err := live.LoadGame(ctx, g.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("LoadGame after the end: got %v, want ErrNotFound", err)
+	if _, err := live.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
+		t.Errorf("ClaimGame after the end: got %v, want ErrNotOwner", err)
 	}
 
 	// Ending it again must not touch the players' next game.
+	join(t, live, "w", "b")
 	next := liveGame("w", "b")
-	if err := live.StartGame(ctx, next, false); err != nil {
+	if err := live.StartGame(ctx, next, store.FromQueue); err != nil {
 		t.Fatal(err)
 	}
 	if err := live.EndGame(ctx, g.ID, "w", "b"); err != nil {
@@ -213,43 +246,99 @@ func TestLiveGameLifecycle(t *testing.T) {
 	}
 }
 
-func TestStartGameTakesBothPlayersOrNeither(t *testing.T) {
-	_, live, _ := testenv.Open(t)
+func TestOnlyTheOwnerCanWrite(t *testing.T) {
+	first, rdb := server(t)
+	first.OwnerTTL = 200 * time.Millisecond
+	second := store.NewLive(rdb, "s1") // same name, as after a restart
 	ctx := t.Context()
+	join(t, first, "w", "b")
+	g := liveGame("w", "b")
+	if err := first.StartGame(ctx, g, store.FromQueue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.ClaimGame(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
+		t.Fatalf("claiming an owned game: got %v, want ErrNotOwner", err)
+	}
 
+	// Renewed leases last longer than the TTL.
+	for range 4 {
+		time.Sleep(100 * time.Millisecond)
+		if lost, err := first.RenewGames(ctx, g.ID); err != nil || len(lost) != 0 {
+			t.Fatalf("RenewGames = %v, %v", lost, err)
+		}
+	}
+
+	// The first server stops renewing, as if it was paused.
+	time.Sleep(300 * time.Millisecond)
+	if _, err := second.ClaimGame(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	stale := g.Position
+	stale.FEN = "stale"
+	if err := first.SavePosition(ctx, g.ID, stale); !errors.Is(err, store.ErrNotOwner) {
+		t.Errorf("former owner saving: got %v, want ErrNotOwner", err)
+	}
+	if lost, err := first.RenewGames(ctx, "other", g.ID); err != nil || !slices.Equal(lost, []string{"other", g.ID}) {
+		t.Errorf("former owner renewing: lost %v, %v", lost, err)
+	}
+	if err := first.ReleaseGame(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.SavePosition(ctx, g.ID, g.Position); err != nil {
+		t.Errorf("the new owner lost the game to the former one: %v", err)
+	}
+	if fen := rdb.HGet(ctx, "game:"+g.ID, "fen").Val(); fen != "start" {
+		t.Errorf("stored position is %q, want start", fen)
+	}
+}
+
+func TestStartGameTakesBothPlayersOrNeither(t *testing.T) {
+	live, _ := server(t)
+	ctx := t.Context()
+	online(t, live, "a", "b", "c")
 	join(t, live, "a", "b", "c")
-	if err := live.StartGame(ctx, liveGame("a", "gone"), true); !errors.Is(err, store.ErrNotQueued) {
+	if err := live.StartGame(ctx, liveGame("a", "gone"), store.FromQueue); !errors.Is(err, store.ErrNotQueued) {
 		t.Fatalf("got %v, want ErrNotQueued", err)
 	}
 	if got := queued(t, live); !slices.Equal(got, []string{"a", "b", "c"}) {
 		t.Fatalf("queue is %v after a failed match, want a, b and c", got)
 	}
 
-	if err := live.StartGame(ctx, liveGame("a", "b"), true); err != nil {
+	if err := live.StartGame(ctx, liveGame("a", "b"), store.FromQueue); err != nil {
 		t.Fatal(err)
 	}
 	if got := queued(t, live); !slices.Equal(got, []string{"c"}) {
 		t.Errorf("queue is %v, want only c", got)
 	}
-	if err := live.StartGame(ctx, liveGame("c", "a"), false); !errors.Is(err, store.ErrPlaying) {
+	if err := live.StartGame(ctx, liveGame("c", "a"), store.FromInvite); !errors.Is(err, store.ErrPlaying) {
 		t.Errorf("second game for a: got %v, want ErrPlaying", err)
 	}
-	if err := live.JoinQueue(ctx, "5+0", store.Waiting{UserID: "a"}); !errors.Is(err, store.ErrPlaying) {
+	if err := live.JoinQueue(ctx, "5+0", store.Waiting{UserID: "a"}, noMessage); !errors.Is(err, store.ErrPlaying) {
 		t.Errorf("queueing while playing: got %v, want ErrPlaying", err)
+	}
+	if err := live.CreateInvite(ctx, store.Invite{ID: "i", HostID: "a"}, nil, noMessage); !errors.Is(err, store.ErrPlaying) {
+		t.Errorf("inviting while playing: got %v, want ErrPlaying", err)
 	}
 }
 
 // Many matchers race to pair the same player: exactly one may win.
 func TestNoOneIsMatchedTwice(t *testing.T) {
-	_, live, _ := testenv.Open(t)
-	join(t, live, "popular")
+	live, _ := server(t)
+	players := []string{"popular"}
+	for i := range 20 {
+		players = append(players, fmt.Sprintf("other-%d", i))
+	}
+	online(t, live, players...)
+	join(t, live, players...)
 	var started atomic.Int64
 	var wg sync.WaitGroup
-	for i := range 20 {
-		other := fmt.Sprintf("other-%d", i)
-		join(t, live, other)
+	for _, other := range players[1:] {
+		g := liveGame("popular", other)
 		wg.Go(func() {
-			switch err := live.StartGame(t.Context(), liveGame("popular", other), true); {
+			switch err := live.StartGame(t.Context(), g, store.FromQueue); {
 			case err == nil:
 				started.Add(1)
 			case !errors.Is(err, store.ErrPlaying) && !errors.Is(err, store.ErrNotQueued):
@@ -267,16 +356,19 @@ func TestNoOneIsMatchedTwice(t *testing.T) {
 }
 
 func TestQueue(t *testing.T) {
-	_, live, rdb := testenv.Open(t)
+	live, rdb := server(t)
 	ctx := t.Context()
+	bus := online(t, live, "a", "b")
 	first := store.Waiting{UserID: "a", Rating: 1234, Joined: time.UnixMilli(5000)}
 	again := first
 	again.Joined = time.UnixMilli(9000)
-	for _, w := range []store.Waiting{first, again} {
-		if err := live.JoinQueue(ctx, "5+0", w); err != nil {
+	for _, w := range []store.Waiting{first, again, {UserID: "b", Rating: 1300, Joined: time.UnixMilli(1)}} {
+		if err := live.JoinQueue(ctx, "5+0", w, noMessage); err != nil {
 			t.Fatal(err)
 		}
 	}
+	bus.Unsubscribe(store.ChannelUser("b")) // b disconnects
+	waitOffline(t, live, "b")
 	if q, err := live.Queue(ctx, "5+0"); err != nil || !slices.Equal(q, []store.Waiting{first}) {
 		t.Errorf("Queue = %+v, %v; want %+v", q, err, first)
 	}
@@ -286,4 +378,138 @@ func TestQueue(t *testing.T) {
 	if n := rdb.DBSize(ctx).Val(); n != 0 {
 		t.Errorf("%d keys left after leaving", n)
 	}
+}
+
+func waitOffline(t *testing.T, live *store.Live, user string) {
+	t.Helper()
+	for range 500 {
+		on, err := live.Online(t.Context(), user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !on {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s is still online", user)
+}
+
+// A player waits for one thing at a time: an invite or the queue.
+func TestInvites(t *testing.T) {
+	live, rdb := server(t)
+	ctx := t.Context()
+	online(t, live, "host", "guest")
+	create := func(id string) store.Invite {
+		t.Helper()
+		inv := store.Invite{ID: id, HostID: "host", TimeControl: "5+0"}
+		if err := live.CreateInvite(ctx, inv, []string{"5+0"}, noMessage); err != nil {
+			t.Fatal(err)
+		}
+		return inv
+	}
+	gone := func(id string) {
+		t.Helper()
+		if _, err := live.GetInvite(ctx, id); !errors.Is(err, store.ErrNoInvite) {
+			t.Errorf("invite %s: got %v, want ErrNoInvite", id, err)
+		}
+	}
+
+	join(t, live, "host")
+	create("one")
+	if got := queued(t, live); len(got) != 0 {
+		t.Errorf("queue is %v after inviting, want nobody", got)
+	}
+	two := create("two")
+	gone("one")
+	if got, err := live.GetInvite(ctx, "two"); err != nil || got != two {
+		t.Errorf("GetInvite = %+v, %v; want %+v", got, err, two)
+	}
+	join(t, live, "host")
+	gone("two")
+
+	g := liveGame("host", "guest")
+	if err := live.StartGame(ctx, g, store.FromInvite); !errors.Is(err, store.ErrNoInvite) {
+		t.Errorf("starting without an invite: got %v, want ErrNoInvite", err)
+	}
+	create(g.ID)
+	if err := live.StartGame(ctx, g, store.FromInvite); err != nil {
+		t.Fatal(err)
+	}
+	gone(g.ID)
+	if err := live.EndGame(ctx, g.ID, "host", "guest"); err != nil {
+		t.Fatal(err)
+	}
+	if n := rdb.DBSize(ctx).Val(); n != 0 {
+		t.Errorf("%d keys left: %v", n, rdb.Keys(ctx, "*").Val())
+	}
+}
+
+func TestOneServerLeads(t *testing.T) {
+	a, rdb := server(t)
+	b := store.NewLive(rdb, "s2")
+	check := func(l *store.Live, want bool) {
+		t.Helper()
+		if got, err := l.Lead(t.Context()); err != nil || got != want {
+			t.Fatalf("Lead = %v, %v; want %v", got, err, want)
+		}
+	}
+	check(a, true)
+	check(b, false)
+	check(a, true)
+	if err := b.StopLeading(t.Context()); err != nil { // not the leader: no effect
+		t.Fatal(err)
+	}
+	check(b, false)
+	if err := a.StopLeading(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(b, true)
+	check(a, false)
+}
+
+func TestBus(t *testing.T) {
+	live, rdb := server(t)
+	ctx := t.Context()
+	got := make(chan string, 10)
+	restored := make(chan string, 10)
+	bus := live.OpenBus(
+		func(m store.Message) { got <- m.Channel + "=" + string(m.Payload) },
+		func(channel string) { restored <- channel })
+	defer bus.Close()
+	want := func(ch chan string, want string) {
+		t.Helper()
+		select {
+		case s := <-ch:
+			if s != want {
+				t.Fatalf("got %q, want %q", s, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("nothing arrived, want %q", want)
+		}
+	}
+	publish := func(channel, payload string) {
+		t.Helper()
+		if err := live.Publish(ctx, store.Message{Channel: channel, Payload: []byte(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Two users of one channel, such as two tabs: it stays until both leave.
+	for range 2 {
+		if err := bus.Subscribe(ctx, "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bus.Unsubscribe("a")
+	publish("a", "1")
+	want(got, "a=1")
+
+	// After a lost connection the channel comes back and we hear about it.
+	if err := rdb.ClientKillByFilter(ctx, "TYPE", "pubsub").Err(); err != nil {
+		t.Fatal(err)
+	}
+	want(restored, "a")
+	publish("a", "2")
+	want(got, "a=2")
 }

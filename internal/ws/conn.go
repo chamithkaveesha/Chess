@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -23,20 +24,32 @@ const (
 
 // session is one authenticated connection.
 type session struct {
+	id    string
 	user  store.User // as of hello
 	out   chan []byte
 	close context.CancelFunc
 
-	// Guarded by Hub.mu; see Hub.attach.
-	ready  bool // welcome was sent
-	missed bool // a message was dropped because it was not
+	// Guarded by Hub.mu.
+	ready   bool // see Hub.welcome
+	missed  bool // a message was dropped because the session was not ready
+	seq     int  // of the last command
+	pending *pending
 }
 
-// send queues a message without blocking. A client too slow to keep up is
+// pending is a command to a game's owner that has no answer yet.
+type pending struct {
+	command
+	sentAt time.Time
+	tries  int
+}
+
+func (s *session) send(msg any) { s.sendRaw(encode(msg)) }
+
+// sendRaw queues a message without blocking. A client too slow to keep up is
 // disconnected; it gets a fresh snapshot when it comes back.
-func (s *session) send(msg any) {
+func (s *session) sendRaw(msg []byte) {
 	select {
-	case s.out <- encode(msg):
+	case s.out <- msg:
 	default:
 		s.close()
 	}
@@ -59,13 +72,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s := &session{user: user, out: make(chan []byte, sendBuffer), close: cancel}
+	s := &session{id: rand.Text(), user: user, out: make(chan []byte, sendBuffer), close: cancel}
 	go s.write(ctx, conn)
-	defer h.detach(s)
 	if err := h.attach(ctx, s); err != nil {
 		slog.Error("attach", "user_id", user.ID, "err", err)
 		return // the client connects again
 	}
+	defer h.detach(s)
 
 	for {
 		_, data, err := conn.Read(ctx)

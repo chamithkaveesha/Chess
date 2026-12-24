@@ -18,6 +18,9 @@ var (
 	ErrNotYourTurn = errors.New("it is not your turn")
 	ErrWrongPly    = errors.New("the move is for a later ply than the current position")
 	ErrIllegalMove = errors.New("illegal move")
+	// ErrAlreadyPlayed means the move is for an earlier ply. This is normal when
+	// a move is sent again because the answer got lost.
+	ErrAlreadyPlayed = errors.New("that move was already played")
 )
 
 // Reasons a game can end.
@@ -149,8 +152,8 @@ func (a *Actor) Run(ctx context.Context) (State, *Result) {
 }
 
 // Move plays a move for a player. ply is the number of the half-move being
-// made, starting at 1. A move for a ply that was already played is ignored, so
-// a client can safely send the same move twice.
+// made, starting at 1. A move for a ply that was already played changes nothing
+// and gives ErrAlreadyPlayed, so it is safe to send a move twice.
 func (a *Actor) Move(ctx context.Context, playerID string, ply int, uci string) error {
 	var moveErr error
 	if err := a.do(ctx, func() { moveErr = a.move(playerID, ply, uci) }); err != nil {
@@ -198,7 +201,7 @@ func (a *Actor) move(playerID string, ply int, uci string) error {
 	played := len(a.board.Moves())
 	switch {
 	case ply <= played:
-		return nil
+		return ErrAlreadyPlayed
 	case side != a.turn():
 		return ErrNotYourTurn
 	case ply != played+1:

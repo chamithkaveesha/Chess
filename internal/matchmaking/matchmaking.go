@@ -62,11 +62,14 @@ func Pair(players []Player, now time.Time) [][2]Player {
 
 // Lobby is where the matcher finds players and starts their games.
 type Lobby interface {
+	// Lead reports whether this server runs the matcher at the moment.
+	Lead(ctx context.Context) (bool, error)
 	Waiting(ctx context.Context) ([]Player, error)
 	Start(ctx context.Context, a, b Player)
 }
 
-// Run pairs the lobby's players until ctx is cancelled.
+// Run pairs the lobby's players until ctx is cancelled. Every server runs it,
+// but only the leader does the work.
 func Run(ctx context.Context, lobby Lobby) {
 	tick := time.NewTicker(matchEvery)
 	defer tick.Stop()
@@ -76,15 +79,22 @@ func Run(ctx context.Context, lobby Lobby) {
 			return
 		case <-tick.C:
 		}
-		players, err := lobby.Waiting(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				slog.Error("matchmaking: read the queue", "err", err)
-			}
-			continue
-		}
-		for _, pair := range Pair(players, time.Now()) {
-			lobby.Start(ctx, pair[0], pair[1])
+		if err := match(ctx, lobby); err != nil && ctx.Err() == nil {
+			slog.Error("matchmaking", "err", err)
 		}
 	}
+}
+
+func match(ctx context.Context, lobby Lobby) error {
+	if leader, err := lobby.Lead(ctx); err != nil || !leader {
+		return err
+	}
+	players, err := lobby.Waiting(ctx)
+	if err != nil {
+		return err
+	}
+	for _, pair := range Pair(players, time.Now()) {
+		lobby.Start(ctx, pair[0], pair[1])
+	}
+	return nil
 }
