@@ -2,7 +2,7 @@
 
 A real-time multiplayer chess server in Go. The server validates every move and owns both clocks. Players are matched by Elo, can reconnect mid-game, and play across horizontally scaled instances that coordinate through Redis pub/sub. A game survives the loss of the instance that owns it. Play-vs-computer runs on a pool of Stockfish workers.
 
-> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games. Monitoring, Kubernetes and the bot are not built yet.
+> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Monitoring, Kubernetes and the bot are not built yet.
 
 ## Run it
 
@@ -12,11 +12,12 @@ docker compose up --build
 
 Open <http://localhost:8080> in two different browsers (or one normal and one private window) and click **Find a 5-minute game** in both.
 
-This starts Nginx with the web client, three game servers, PostgreSQL and Redis. To see a game survive, find its owner and kill it:
+This starts Nginx with the web client, three game servers, PostgreSQL and Redis. To see a game survive, find its owner and kill it. The game goes on after about 10 seconds:
 
 ```sh
 docker compose logs server | grep "running game"   # the last line names the owner
 docker kill chess-server-1                         # or -2, -3
+docker compose logs server | grep "taking over"    # who took the game, and from whom
 docker compose up -d                               # bring it back
 ```
 
@@ -27,6 +28,17 @@ docker compose up -d                               # bring it back
 - A player's server passes moves to the owner over Redis pub/sub, and repeats them until there is an answer. The owner checks the move, saves the position and publishes it to both players' servers.
 - A server that shuts down hands its games over at once. If it crashes, the others take its games when the leases run out.
 - One server at a time, chosen by another lease, pairs the waiting players.
+
+### When a server crashes
+
+1. The owner renews its lease about every 3 seconds, and each time stamps a heartbeat in the game.
+2. After a crash the lease runs out. The other servers look for games without an owner every 2 seconds, and Redis lets exactly one of them take each game.
+3. The new owner charges the player to move only up to the last heartbeat, not for the outage. A crash can give a player back up to about 3 seconds, but never cost them any.
+4. It sends both players the position. A move made during the outage was not lost: the player's server sends it again right away. A player who was connected to the dead server reconnects and plays the move again.
+
+`cmd/server/crash_test.go` proves this with real processes: it kills one of three servers in the middle of 24 games, then the other two at once, and checks every move, clock and rating. In a typical run the games are back 7 to 11 seconds after the kill.
+
+Each server counts its takeovers in `chess_failovers_total`, and measures them from the last heartbeat in `chess_failover_seconds`, on `/metrics`.
 
 ## Develop
 

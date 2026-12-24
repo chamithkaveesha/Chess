@@ -64,6 +64,10 @@ func (g *liveGame) run() {
 	cancel()
 	if err != nil {
 		slog.Error("game", "game_id", id, "err", err)
+		// Nobody could play: save the clocks as they were.
+		if err := h.savePosition(id, g.rec.Position); err != nil {
+			slog.Error("save position", "game_id", id, "err", err)
+		}
 		g.remove()
 		g.release()
 		return
@@ -97,6 +101,7 @@ func (g *liveGame) remove() {
 func (g *liveGame) serve() {
 	_ = g.actor.Sync(g.ctx, func(st game.State) {
 		white, black := g.snapshot(g.rec.White.ID, st), g.snapshot(g.rec.Black.ID, st)
+		white.NewOwner, black.NewOwner = true, true
 		g.publish(white.to(g.rec.White.ID), black.to(g.rec.Black.ID))
 	})
 	for {
@@ -157,10 +162,8 @@ func (g *liveGame) moved(uci string, s game.State) {
 // savePosition reports whether Redis has the position now. If the game belongs
 // to another server, it stops ours.
 func (g *liveGame) savePosition(s game.State) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), moveTimeout)
-	defer cancel()
-	err := g.hub.live.SavePosition(ctx, g.rec.ID, store.LivePosition{
-		FEN: s.FEN, Moves: s.Moves, White: s.White, Black: s.Black, At: time.Now(),
+	err := g.hub.savePosition(g.rec.ID, store.LivePosition{
+		FEN: s.FEN, Moves: s.Moves, White: s.White, Black: s.Black,
 	})
 	g.unsaved = err != nil
 	if errors.Is(err, store.ErrNotOwner) {
@@ -170,6 +173,12 @@ func (g *liveGame) savePosition(s game.State) bool {
 		slog.Error("save position", "game_id", g.rec.ID, "ply", s.Ply, "err", err)
 	}
 	return err == nil
+}
+
+func (h *Hub) savePosition(gameID string, p store.LivePosition) error {
+	ctx, cancel := context.WithTimeout(context.Background(), moveTimeout)
+	defer cancel()
+	return h.live.SavePosition(ctx, gameID, p)
 }
 
 func (g *liveGame) publish(msgs ...store.Message) {

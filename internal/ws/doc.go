@@ -24,4 +24,8 @@
 //   - A new game is announced on games:unowned, and the first server to take
 //     its lease becomes the owner. All servers also look for games without an
 //     owner every 2 s, which picks up those of a server that is gone.
+//   - The owner renews its lease and stamps a heartbeat in the game about every
+//     3 s. After a crash, the side to move is charged up to the last heartbeat
+//     and nobody for the outage. So a crash can give a player back up to 3 s,
+//     but never cost them any time.
 package ws
