@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: chess
+    type: file
+    updateIntervalSeconds: 15 # look for changes to the file
+    options:
+      path: /etc/dashboards

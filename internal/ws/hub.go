@@ -172,11 +172,16 @@ func (h *Hub) deliver(userID string, e envelope) {
 			s.missed = true
 			continue
 		}
-		if s.pending != nil && e.answers(s.pending.command) {
+		answered := s.pending
+		if answered != nil && e.answers(answered.command) {
 			s.pending = nil
 		}
 		for _, m := range e.Messages {
 			s.sendRaw(m)
+		}
+		if s.pending == nil && answered != nil && answered.Kind == "move" && e.Session == "" && !e.Over {
+			// The move was accepted: refusals go to one session only.
+			metrics.MoveLatency.Observe(time.Since(answered.since).Seconds())
 		}
 		if p := s.pending; p != nil && e.NewOwner && p.GameID == e.GameID && !h.closed {
 			// The former owner did not get to this command. Repeat it at once:
@@ -199,6 +204,7 @@ func (h *Hub) attach(ctx context.Context, s *session) error {
 	h.mu.Lock()
 	if h.sessions[s.user.ID] == nil {
 		h.sessions[s.user.ID] = map[*session]struct{}{}
+		metrics.ConnectedPlayers.Inc()
 	}
 	h.sessions[s.user.ID][s] = struct{}{}
 	h.mu.Unlock()
@@ -227,6 +233,7 @@ func (h *Hub) forget(s *session) {
 	delete(h.sessions[s.user.ID], s)
 	if len(h.sessions[s.user.ID]) == 0 {
 		delete(h.sessions, s.user.ID)
+		metrics.ConnectedPlayers.Dec()
 	}
 }
 
@@ -254,7 +261,7 @@ func (h *Hub) welcome(ctx context.Context, s *session, user store.User) error {
 		h.mu.Unlock()
 
 		if id != "" {
-			h.command(ctx, s, command{Kind: "sync", GameID: id})
+			h.command(ctx, s, command{Kind: "sync", GameID: id}, time.Now())
 		}
 		return nil
 	}
@@ -434,6 +441,7 @@ func (h *Hub) offer(ctx context.Context, gameID string) {
 
 // play passes a player's move or resignation on to the owner of the game.
 func (h *Hub) play(ctx context.Context, s *session, m clientMessage) error {
+	received := time.Now()
 	id, err := h.live.UserGame(ctx, s.user.ID)
 	if err != nil {
 		return err
@@ -441,17 +449,17 @@ func (h *Hub) play(ctx context.Context, s *session, m clientMessage) error {
 	if id == "" || id != m.GameID {
 		return game.ErrGameOver
 	}
-	h.command(ctx, s, command{Kind: m.Type, GameID: id, Ply: m.Ply, UCI: m.UCI})
+	h.command(ctx, s, command{Kind: m.Type, GameID: id, Ply: m.Ply, UCI: m.UCI}, received)
 	return nil
 }
 
 // command sends c to the game's owner and repeats it until there is an answer.
 // A session has one command at a time; a new one replaces the last.
-func (h *Hub) command(ctx context.Context, s *session, c command) {
+func (h *Hub) command(ctx context.Context, s *session, c command, since time.Time) {
 	h.mu.Lock()
 	s.seq++
 	c.UserID, c.Session, c.Seq = s.user.ID, s.id, s.seq
-	s.pending = &pending{command: c, sentAt: time.Now()}
+	s.pending = &pending{command: c, since: since, sentAt: time.Now()}
 	h.mu.Unlock()
 	h.publishCommand(ctx, c)
 }
@@ -566,6 +574,7 @@ func (h *Hub) claim(id string) {
 		return // the lease runs out and another server takes the game
 	}
 	h.games[id] = g
+	metrics.ActiveGames.Inc()
 	h.tasks.Go(g.run)
 }
 
@@ -604,13 +613,20 @@ type lobby struct {
 	tc  string
 }
 
-func (l lobby) Lead(ctx context.Context) (bool, error) { return l.hub.live.Lead(ctx) }
+func (l lobby) Lead(ctx context.Context) (bool, error) {
+	leader, err := l.hub.live.Lead(ctx)
+	if !leader {
+		metrics.QueueSize.WithLabelValues(l.tc).Set(0) // the leader reports it
+	}
+	return leader, err
+}
 
 func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
 	queue, err := l.hub.live.Queue(ctx, l.tc)
 	if err != nil {
 		return nil, err
 	}
+	metrics.QueueSize.WithLabelValues(l.tc).Set(float64(len(queue)))
 	players := make([]matchmaking.Player, len(queue))
 	for i, w := range queue {
 		players[i] = matchmaking.Player{ID: w.UserID, Rating: w.Rating, Joined: w.Joined}
@@ -622,7 +638,13 @@ func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
 // queue, unless they left it themselves.
 func (l lobby) Start(ctx context.Context, a, b matchmaking.Player) {
 	err := l.hub.startGame(ctx, newUUID(), l.tc, a.ID, b.ID, store.FromQueue)
-	if err == nil || ctx.Err() != nil || errors.Is(err, store.ErrNotQueued) || errors.Is(err, store.ErrPlaying) {
+	if err == nil {
+		for _, p := range []matchmaking.Player{a, b} {
+			metrics.MatchWait.Observe(time.Since(p.Joined).Seconds())
+		}
+		return
+	}
+	if ctx.Err() != nil || errors.Is(err, store.ErrNotQueued) || errors.Is(err, store.ErrPlaying) {
 		return
 	}
 	slog.Error("could not start a matched game", "a", a.ID, "b", b.ID, "err", err)

@@ -1,0 +1,15 @@
+# Prometheus for the local stack: http://localhost:9090
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: chess-server
+    # The three replicas in docker-compose.yml, by container name. Listing them
+    # makes a dead one show up as down instead of just disappearing.
+    static_configs:
+      - targets: [chess-server-1:8080, chess-server-2:8080, chess-server-3:8080]
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: (.+):\d+
+        target_label: instance
