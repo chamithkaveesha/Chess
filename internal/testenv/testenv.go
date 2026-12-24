@@ -27,6 +27,8 @@ const startTimeout = 2 * time.Minute
 var (
 	pool *pgxpool.Pool
 	rdb  *redis.Client
+
+	databaseURL, redisURL string
 )
 
 // Main runs a package's tests with one PostgreSQL and one Redis. Call it from
@@ -57,6 +59,10 @@ func Open(t *testing.T) (*store.DB, *redis.Client) {
 	}
 	return store.NewDB(pool), rdb
 }
+
+// URLs returns where PostgreSQL and Redis are, for tests that start servers of
+// their own.
+func URLs() (database, redis string) { return databaseURL, redisURL }
 
 func start() (stop func(), err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
@@ -105,14 +111,16 @@ func start() (stop func(), err error) {
 	if err != nil {
 		return stop, err
 	}
-	if pool, err = store.OpenPostgres(ctx, "postgres://postgres:test@"+pgAddr+"/postgres?sslmode=disable"); err != nil {
+	databaseURL = "postgres://postgres:test@" + pgAddr + "/postgres?sslmode=disable"
+	if pool, err = store.OpenPostgres(ctx, databaseURL); err != nil {
 		return stop, err
 	}
 	rdAddr, err := rd.PortEndpoint(ctx, "6379/tcp", "")
 	if err != nil {
 		return stop, err
 	}
-	if rdb, err = store.OpenRedis(ctx, "redis://"+rdAddr+"/0"); err != nil {
+	redisURL = "redis://" + rdAddr + "/0"
+	if rdb, err = store.OpenRedis(ctx, redisURL); err != nil {
 		return stop, err
 	}
 	return stop, migrate(ctx)

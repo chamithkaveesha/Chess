@@ -15,6 +15,7 @@ import (
 	"github.com/chamithkaveesha/Chess/internal/auth"
 	"github.com/chamithkaveesha/Chess/internal/game"
 	"github.com/chamithkaveesha/Chess/internal/matchmaking"
+	"github.com/chamithkaveesha/Chess/internal/metrics"
 	"github.com/chamithkaveesha/Chess/internal/store"
 )
 
@@ -176,6 +177,13 @@ func (h *Hub) deliver(userID string, e envelope) {
 		}
 		for _, m := range e.Messages {
 			s.sendRaw(m)
+		}
+		if p := s.pending; p != nil && e.NewOwner && p.GameID == e.GameID && !h.closed {
+			// The former owner did not get to this command. Repeat it at once:
+			// the player's clock is running again.
+			p.sentAt = time.Now()
+			c := p.command
+			h.tasks.Go(func() { h.publishCommand(h.ctx, c) })
 		}
 	}
 }
@@ -405,7 +413,7 @@ func (h *Hub) startGame(ctx context.Context, id, tc, userA, userB string, from s
 	}
 	err = h.live.StartGame(ctx, store.LiveGame{
 		ID: id, TimeControl: tc, White: white, Black: black, StartedAt: now,
-		Position: store.LivePosition{FEN: game.StartFEN, White: initial, Black: initial, At: now},
+		Position: store.LivePosition{FEN: game.StartFEN, White: initial, Black: initial},
 	}, from)
 	if err != nil {
 		return err
@@ -525,9 +533,13 @@ func (h *Hub) claim(id string) {
 		return
 	}
 
-	rec, err := h.live.ClaimGame(ctx, id)
+	rec, crash, err := h.live.ClaimGame(ctx, id)
 	if errors.Is(err, store.ErrNotOwner) {
 		return // another server was faster
+	}
+	if crash != nil {
+		slog.Warn("taking over a game", "game_id", id, "from", crash.Server, "silent_ms", crash.Silent.Milliseconds())
+		metrics.Failover(crash.Silent)
 	}
 	var g *liveGame
 	if err == nil {
@@ -557,7 +569,9 @@ func (h *Hub) claim(id string) {
 	h.tasks.Go(g.run)
 }
 
-// renew extends the leases of this server's games and stops those it lost.
+// renew extends the leases of this server's games and stops those it lost. It
+// is also their heartbeat: after a crash, the side to move has used the time up
+// to the last one.
 func (h *Hub) renew() {
 	h.mu.Lock()
 	var ids []string

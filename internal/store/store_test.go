@@ -136,7 +136,7 @@ func liveGame(white, black string) store.LiveGame {
 		White: store.User{ID: white, Name: "W", Rating: 1300},
 		Black: store.User{ID: black, Name: "B", Rating: 1250},
 		Position: store.LivePosition{
-			FEN: "start", Moves: []string{}, White: 5 * time.Minute, Black: 5 * time.Minute, At: at,
+			FEN: "start", Moves: []string{}, White: 5 * time.Minute, Black: 5 * time.Minute,
 		},
 	}
 }
@@ -198,8 +198,8 @@ func TestLiveGameLifecycle(t *testing.T) {
 	if ids, err := live.UnownedGames(ctx); err != nil || !slices.Equal(ids, []string{g.ID}) {
 		t.Errorf("UnownedGames = %v, %v", ids, err)
 	}
-	if got, err := live.ClaimGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
-		t.Fatalf("ClaimGame = %+v, %v; want %+v", got, err, g)
+	if got, crash, err := live.ClaimGame(ctx, g.ID); err != nil || crash != nil || !reflect.DeepEqual(got, g) {
+		t.Fatalf("ClaimGame = %+v, %v, %v; want %+v", got, crash, err, g)
 	}
 	if ids, err := live.UnownedGames(ctx); err != nil || len(ids) != 0 {
 		t.Errorf("UnownedGames = %v, %v after the claim", ids, err)
@@ -207,7 +207,7 @@ func TestLiveGameLifecycle(t *testing.T) {
 
 	g.Position = store.LivePosition{
 		FEN: "later", Moves: []string{"e2e4", "e7e5"},
-		White: 299 * time.Second, Black: 298 * time.Second, At: g.StartedAt.Add(3 * time.Second),
+		White: 299 * time.Second, Black: 298 * time.Second,
 	}
 	if err := live.SavePosition(ctx, g.ID, g.Position); err != nil {
 		t.Fatal(err)
@@ -215,8 +215,8 @@ func TestLiveGameLifecycle(t *testing.T) {
 	if err := live.ReleaseGame(ctx, g.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := live.ClaimGame(ctx, g.ID); err != nil || !reflect.DeepEqual(got, g) {
-		t.Fatalf("after a move ClaimGame = %+v, %v; want %+v", got, err, g)
+	if got, crash, err := live.ClaimGame(ctx, g.ID); err != nil || crash != nil || !reflect.DeepEqual(got, g) {
+		t.Fatalf("after a move ClaimGame = %+v, %v, %v; want %+v", got, crash, err, g)
 	}
 	if id, err := live.UserGame(ctx, "b"); err != nil || id != g.ID {
 		t.Errorf("UserGame = %q, %v; want %q", id, err, g.ID)
@@ -228,7 +228,7 @@ func TestLiveGameLifecycle(t *testing.T) {
 	if n := rdb.DBSize(ctx).Val(); n != 0 {
 		t.Errorf("%d keys left after the game: %v", n, rdb.Keys(ctx, "*").Val())
 	}
-	if _, err := live.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
+	if _, _, err := live.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
 		t.Errorf("ClaimGame after the end: got %v, want ErrNotOwner", err)
 	}
 
@@ -256,10 +256,10 @@ func TestOnlyTheOwnerCanWrite(t *testing.T) {
 	if err := first.StartGame(ctx, g, store.FromQueue); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.ClaimGame(ctx, g.ID); err != nil {
+	if _, _, err := first.ClaimGame(ctx, g.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
+	if _, _, err := second.ClaimGame(ctx, g.ID); !errors.Is(err, store.ErrNotOwner) {
 		t.Fatalf("claiming an owned game: got %v, want ErrNotOwner", err)
 	}
 
@@ -273,7 +273,7 @@ func TestOnlyTheOwnerCanWrite(t *testing.T) {
 
 	// The first server stops renewing, as if it was paused.
 	time.Sleep(300 * time.Millisecond)
-	if _, err := second.ClaimGame(ctx, g.ID); err != nil {
+	if _, _, err := second.ClaimGame(ctx, g.ID); err != nil {
 		t.Fatal(err)
 	}
 	stale := g.Position
@@ -292,6 +292,92 @@ func TestOnlyTheOwnerCanWrite(t *testing.T) {
 	}
 	if fen := rdb.HGet(ctx, "game:"+g.ID, "fen").Val(); fen != "start" {
 		t.Errorf("stored position is %q, want start", fen)
+	}
+}
+
+// After a crash the side to move pays for the time until the last heartbeat,
+// nobody pays for the outage, and a second crash charges nothing twice.
+func TestClaimAfterACrashChargesUpToTheHeartbeat(t *testing.T) {
+	tests := []struct {
+		name         string
+		moves        []string
+		thought      time.Duration // from the start of the turn to the last heartbeat
+		white, black time.Duration // left after the claim
+	}{
+		{"white to move", nil, 20 * time.Second, 280 * time.Second, 300 * time.Second},
+		{"black to move", []string{"e2e4"}, 20 * time.Second, 300 * time.Second, 280 * time.Second},
+		{"out of time", nil, 400 * time.Second, 0, 300 * time.Second},
+		{"crashed right after a move", []string{"e2e4"}, 0, 300 * time.Second, 300 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			live, rdb := server(t)
+			ctx := t.Context()
+			join(t, live, "w", "b")
+			g := liveGame("w", "b")
+			g.Position.Moves = tt.moves
+			if err := live.StartGame(ctx, g, store.FromQueue); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := live.ClaimGame(ctx, g.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			// The owner dies twice, and each time nobody notices for an hour.
+			const outage = time.Hour
+			for crashes := range 2 {
+				if crashes == 0 {
+					beat := rdb.Time(ctx).Val().Add(-outage)
+					rdb.HSet(ctx, "game:"+g.ID, "heartbeat_at", beat.UnixMilli(),
+						"turn_started_at", beat.Add(-tt.thought).UnixMilli())
+				}
+				rdb.Del(ctx, "game:"+g.ID+":owner")
+				got, crash, err := store.NewLive(rdb, "s2").ClaimGame(ctx, g.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Position.White != tt.white || got.Position.Black != tt.black {
+					t.Errorf("crash %d: clocks are %v and %v, want %v and %v", crashes+1,
+						got.Position.White, got.Position.Black, tt.white, tt.black)
+				}
+				if crash == nil {
+					t.Fatalf("crash %d was not noticed", crashes+1)
+				}
+				if crashes == 0 && (crash.Server != "s1" || crash.Silent < outage || crash.Silent > outage+time.Minute) {
+					t.Errorf("crash = %+v, want s1 silent for %v", crash, outage)
+				}
+			}
+		})
+	}
+}
+
+func TestRenewingIsAHeartbeat(t *testing.T) {
+	live, rdb := server(t)
+	ctx := t.Context()
+	join(t, live, "w", "b")
+	g := liveGame("w", "b")
+	if err := live.StartGame(ctx, g, store.FromQueue); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := live.ClaimGame(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := live.RenewGames(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	beat, _ := rdb.HGet(ctx, "game:"+g.ID, "heartbeat_at").Int64()
+	started, _ := rdb.HGet(ctx, "game:"+g.ID, "turn_started_at").Int64()
+	if d := beat - started; d < 100 || d > 5000 {
+		t.Errorf("the heartbeat is %d ms after the start of the turn, want about 100", d)
+	}
+
+	other := store.NewLive(rdb, "s2")
+	if _, err := other.RenewGames(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := rdb.HGet(ctx, "game:"+g.ID, "heartbeat_at").Int64(); now != beat {
+		t.Error("a server that does not own the game stamped a heartbeat")
 	}
 }
 

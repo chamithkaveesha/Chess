@@ -38,6 +38,7 @@ type env struct {
 
 type server struct {
 	hub  *Hub
+	rdb  *redis.Client // its own connection, so that it can be cut
 	live *store.Live
 	http *httptest.Server
 }
@@ -62,12 +63,14 @@ func newEnvWith(t *testing.T, initial time.Duration) *env {
 
 func (e *env) startAll() {
 	for i := range e.servers {
-		live := store.NewLive(e.rdb, fmt.Sprintf("server-%d", i+1))
+		opts := *e.rdb.Options()
+		rdb := redis.NewClient(&opts)
+		live := store.NewLive(rdb, fmt.Sprintf("server-%d", i+1))
 		live.OwnerTTL = 2 * time.Second
 		hub := NewHub(e.db, live, e.signer)
 		hub.timeControls["5+0"] = e.initial
 		hub.Start()
-		e.servers[i] = &server{hub: hub, live: live, http: httptest.NewServer(hub)}
+		e.servers[i] = &server{hub: hub, rdb: rdb, live: live, http: httptest.NewServer(hub)}
 	}
 }
 
@@ -81,8 +84,16 @@ func (e *env) stop(i int) {
 	if s := e.servers[i]; s != nil {
 		s.hub.Close()
 		s.http.Close()
+		_ = s.rdb.Close()
 		e.servers[i] = nil
 	}
+}
+
+// crash stops a server that cannot reach Redis any more. So, as in a real
+// crash, it neither saves nor releases its games.
+func (e *env) crash(i int) {
+	_ = e.servers[i].rdb.Close()
+	e.stop(i)
 }
 
 // owner returns the index of the server that runs the game.
@@ -555,6 +566,63 @@ func play(t *testing.T, white, black *client, id string, played int, moves ...st
 	}
 }
 
+// resume waits until the players have the game back from a new owner. Whoever
+// was on the stopped server connects again, to another one. It returns the first
+// position the new owner sent to Black.
+func (e *env) resume(id string, white, black *client, stopped int) (w, b *client, state msg) {
+	e.t.Helper()
+	name := map[*client]string{white: "alice", black: "bob"}
+	if e.user("alice").ID != e.rdb.HGet(e.t.Context(), "game:"+id, "white_id").Val() {
+		name = map[*client]string{white: "bob", black: "alice"}
+	}
+	back := func(c *client) *client {
+		if c.server == stopped {
+			c, _ = e.login(name[c])
+		}
+		return c
+	}
+	w, b = back(white), back(black)
+	for _, c := range []*client{w, b} {
+		if state = c.until("state"); state["ply"] != float64(1) {
+			e.t.Fatalf("unexpected state %v", state)
+		}
+	}
+	return w, b, state
+}
+
+// After a crash, the side to move pays for its time until the crash, give or
+// take a heartbeat, but not for the outage.
+func TestClocksAreFairAfterACrash(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	play(t, white, black, id, 0, "e2e4")
+	moved := time.Now()
+	time.Sleep(1500 * time.Millisecond) // Black is thinking
+
+	owner := e.owner(id)
+	heartbeat := e.servers[owner].live.OwnerTTL / renewsPerTTL
+	thought := time.Since(moved)
+	e.crash(owner)
+	white, black, m := e.resume(id, white, black, owner)
+	elapsed := time.Since(moved)
+
+	const slack = 300 * time.Millisecond
+	used := 5*time.Minute - time.Duration(m["black_ms"].(float64))*time.Millisecond
+	if used < thought-heartbeat-slack || used > thought+slack {
+		t.Errorf("Black thought for %v and was charged %v (%v passed in all)", thought, used, elapsed)
+	}
+	if elapsed < thought+slack+heartbeat {
+		t.Errorf("the outage was too short to prove anything: %v", elapsed-thought)
+	}
+
+	black.send(msg{"type": "move", "game_id": id, "ply": 2, "uci": "e7e5"})
+	for _, c := range []*client{white, black} {
+		if m := c.until("moved"); m["uci"] != "e7e5" {
+			t.Errorf("got %v, want e7e5", m)
+		}
+	}
+}
+
 func TestAnotherServerTakesOverWhenTheOwnerStops(t *testing.T) {
 	e := newEnv(t)
 	white, black, id := e.startGame()
@@ -564,21 +632,7 @@ func TestAnotherServerTakesOverWhenTheOwnerStops(t *testing.T) {
 	stopped := time.Now()
 	e.stop(owner)
 
-	// Whoever was on that server connects again, to another one.
-	name := map[*client]string{white: "alice", black: "bob"}
-	if e.user("alice").ID != e.rdb.HGet(t.Context(), "game:"+id, "white_id").Val() {
-		name = map[*client]string{white: "bob", black: "alice"}
-	}
-	back := func(c *client) *client {
-		if c.server == owner {
-			c, _ = e.login(name[c])
-		}
-		if m := c.until("state"); m["ply"] != float64(1) {
-			t.Fatalf("unexpected state %v", m)
-		}
-		return c
-	}
-	white, black = back(white), back(black)
+	white, black, _ = e.resume(id, white, black, owner)
 	if took := time.Since(stopped); took > 5*time.Second {
 		t.Errorf("the takeover took %v", took)
 	}

@@ -51,10 +51,15 @@ type LiveGame struct {
 // LivePosition is the part of a game that changes with every move.
 type LivePosition struct {
 	FEN   string
-	Moves []string // UCI
-	White time.Duration
+	Moves []string      // UCI
+	White time.Duration // time left, as of when the position is stored
 	Black time.Duration
-	At    time.Time // when the clocks showed these times
+}
+
+// Crash describes the owner that a game was taken over from.
+type Crash struct {
+	Server string
+	Silent time.Duration // since its last heartbeat
 }
 
 // Waiting is a player in the matchmaking queue.
@@ -105,6 +110,13 @@ const (
 	FromInvite StartFrom = "invite" // there is an invite with the game's id
 )
 
+// luaNow sets now to the time in ms. Clocks are only ever compared with Redis'
+// own time, as the servers' clocks may differ.
+const luaNow = `
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+`
+
 // startGame records a game and claims both players for it. It takes them out
 // of the queue and removes their invites. It does all of that or nothing, so
 // no one is matched twice.
@@ -113,7 +125,7 @@ const (
 // both players' invite keys
 // ARGV: game id, both player ids, StartFrom, then the fields and values of the
 // game hash
-var startGame = redis.NewScript(`
+var startGame = redis.NewScript(luaNow + `
 if redis.call('EXISTS', KEYS[3], KEYS[4]) > 0 then
 	return 'playing'
 end
@@ -131,7 +143,7 @@ for i = 8, 9 do
 		redis.call('DEL', KEYS[i], 'invite:' .. invite)
 	end
 end
-redis.call('HSET', KEYS[1], unpack(ARGV, 5))
+redis.call('HSET', KEYS[1], 'turn_started_at', now, 'heartbeat_at', now, unpack(ARGV, 5))
 redis.call('SADD', KEYS[2], ARGV[1])
 redis.call('SET', KEYS[3], ARGV[1])
 redis.call('SET', KEYS[4], ARGV[1])
@@ -168,37 +180,75 @@ func (l *Live) StartGame(ctx context.Context, g LiveGame, from StartFrom) error 
 }
 
 // claimGame takes the lease of a running game that has no owner.
-var claimGame = redis.NewScript(`
+//
+// It charges the side to move for the time until the last heartbeat, and
+// nobody for the time without an owner. The turn starts again now, so that the
+// next claim does not charge for the same time, or for this outage.
+//
+// It returns nothing if there is nothing to claim. Otherwise it returns the
+// former owner, or ” if the game is new or was released, and the time since
+// the last heartbeat.
+//
+// KEYS: games:active, lease, game
+// ARGV: game id, this server, TTL in ms
+var claimGame = redis.NewScript(luaNow + `
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
-	return 0
+	return {}
 end
-if redis.call('SET', KEYS[2], ARGV[2], 'NX', 'PX', ARGV[3]) then
-	return 1
+if not redis.call('SET', KEYS[2], ARGV[2], 'NX', 'PX', ARGV[3]) then
+	return {}
 end
-return 0
+local g = redis.call('HMGET', KEYS[3], 'ply', 'turn_started_at', 'heartbeat_at', 'owner')
+local ply, started, beat = tonumber(g[1]), tonumber(g[2]), tonumber(g[3])
+local silent = 0
+if ply and started and beat then
+	local clock = ply % 2 == 0 and 'white_ms' or 'black_ms'
+	local left = tonumber(redis.call('HGET', KEYS[3], clock))
+	if left then
+		redis.call('HSET', KEYS[3], clock, math.max(0, left - math.max(0, beat - started)))
+	end
+	silent = math.max(0, now - beat)
+end
+redis.call('HSET', KEYS[3], 'turn_started_at', now, 'heartbeat_at', now, 'owner', ARGV[2])
+return {g[4] or '', tostring(silent)}
 `)
 
 // ClaimGame makes this server the owner of a game. For each game only one
-// server can succeed; the others get ErrNotOwner.
-func (l *Live) ClaimGame(ctx context.Context, id string) (LiveGame, error) {
-	ok, err := claimGame.Run(ctx, l.rdb, []string{keyActive, keyOwner(id)},
-		id, l.me, l.OwnerTTL.Milliseconds()).Bool()
+// server can succeed; the others get ErrNotOwner. If the former owner did not
+// release the game, crash says who it was.
+func (l *Live) ClaimGame(ctx context.Context, id string) (g LiveGame, crash *Crash, err error) {
+	res, err := claimGame.Run(ctx, l.rdb, []string{keyActive, keyOwner(id), keyGame(id)},
+		id, l.me, l.OwnerTTL.Milliseconds()).StringSlice()
 	if err != nil {
-		return LiveGame{}, fmt.Errorf("claim game: %w", err)
+		return LiveGame{}, nil, fmt.Errorf("claim game: %w", err)
 	}
-	if !ok {
-		return LiveGame{}, ErrNotOwner
+	if len(res) != 2 {
+		return LiveGame{}, nil, ErrNotOwner
 	}
-	return l.loadGame(ctx, id)
+	if res[0] != "" {
+		ms, err := strconv.ParseInt(res[1], 10, 64)
+		if err != nil {
+			return LiveGame{}, nil, fmt.Errorf("claim game: %w", err)
+		}
+		server, _, _ := strings.Cut(res[0], "/")
+		crash = &Crash{Server: server, Silent: time.Duration(ms) * time.Millisecond}
+	}
+	g, err = l.loadGame(ctx, id)
+	return g, crash, err
 }
 
-// renewGames extends the leases that ARGV[1] still holds and returns the
-// positions of the others.
-var renewGames = redis.NewScript(`
+// renewGames extends the leases that ARGV[1] still holds, stamps the
+// heartbeats of those games and returns the positions of the others.
+//
+// KEYS: all leases, then the games in the same order
+// ARGV: this server, TTL in ms
+var renewGames = redis.NewScript(luaNow + `
 local lost = {}
-for i, key in ipairs(KEYS) do
-	if redis.call('GET', key) == ARGV[1] then
-		redis.call('PEXPIRE', key, ARGV[2])
+local n = #KEYS / 2
+for i = 1, n do
+	if redis.call('GET', KEYS[i]) == ARGV[1] then
+		redis.call('PEXPIRE', KEYS[i], ARGV[2])
+		redis.call('HSET', KEYS[n + i], 'heartbeat_at', now)
 	else
 		lost[#lost + 1] = i
 	end
@@ -206,15 +256,15 @@ end
 return lost
 `)
 
-// RenewGames extends this server's leases. It returns the games that this
-// server does not own any more.
+// RenewGames extends this server's leases and records that it is alive. It
+// returns the games that this server does not own any more.
 func (l *Live) RenewGames(ctx context.Context, ids ...string) (lost []string, err error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	keys := make([]string, len(ids))
+	keys := make([]string, 2*len(ids))
 	for i, id := range ids {
-		keys[i] = keyOwner(id)
+		keys[i], keys[len(ids)+i] = keyOwner(id), keyGame(id)
 	}
 	res, err := renewGames.Run(ctx, l.rdb, keys, l.me, l.OwnerTTL.Milliseconds()).Int64Slice()
 	if err != nil {
@@ -233,10 +283,20 @@ end
 return 'ok'
 `)
 
+// releaseGame also forgets the owner: the next one is not taking over from a
+// crash.
+var releaseGame = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+	redis.call('DEL', KEYS[1])
+	redis.call('HDEL', KEYS[2], 'owner')
+end
+return 'ok'
+`)
+
 // ReleaseGame gives up this server's lease, so that another can claim the game
 // right away.
 func (l *Live) ReleaseGame(ctx context.Context, id string) error {
-	if err := release.Run(ctx, l.rdb, []string{keyOwner(id)}, l.me).Err(); err != nil {
+	if err := releaseGame.Run(ctx, l.rdb, []string{keyOwner(id), keyGame(id)}, l.me).Err(); err != nil {
 		return fmt.Errorf("release game: %w", err)
 	}
 	return nil
@@ -263,15 +323,15 @@ func (l *Live) UnownedGames(ctx context.Context) ([]string, error) {
 
 // savePosition writes only for the owner. This is the fence: a server that was
 // paused, lost its lease and wakes up cannot overwrite the new owner's state.
-var savePosition = redis.NewScript(`
+var savePosition = redis.NewScript(luaNow + `
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then
 	return 0
 end
-redis.call('HSET', KEYS[1], unpack(ARGV, 2))
+redis.call('HSET', KEYS[1], 'turn_started_at', now, 'heartbeat_at', now, unpack(ARGV, 2))
 return 1
 `)
 
-// SavePosition stores the position after a move. It returns ErrNotOwner, and
+// SavePosition stores the position, with the clocks as they are now. It returns ErrNotOwner, and
 // changes nothing, if this server does not own the game.
 func (l *Live) SavePosition(ctx context.Context, gameID string, p LivePosition) error {
 	ok, err := savePosition.Run(ctx, l.rdb, []string{keyGame(gameID), keyOwner(gameID)},
@@ -292,7 +352,6 @@ func positionFields(p LivePosition) []any {
 		"ply", len(p.Moves),
 		"white_ms", p.White.Milliseconds(),
 		"black_ms", p.Black.Milliseconds(),
-		"turn_started_at", p.At.UnixMilli(),
 	}
 }
 
@@ -354,7 +413,6 @@ func (l *Live) loadGame(ctx context.Context, id string) (LiveGame, error) {
 			Moves: strings.Fields(h["moves"]),
 			White: ms("white_ms"),
 			Black: ms("black_ms"),
-			At:    time.UnixMilli(number("turn_started_at")),
 		},
 	}
 	return g, bad

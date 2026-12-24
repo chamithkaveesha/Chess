@@ -197,6 +197,10 @@ type envelope struct {
 	GameID string `json:"game_id,omitempty"`
 	Ply    int    `json:"ply,omitempty"`
 	Over   bool   `json:"over,omitempty"`
+
+	// Set when a server has started to run the game. Commands that the former
+	// owner did not answer must be sent again.
+	NewOwner bool `json:"new_owner,omitempty"`
 }
 
 // answers reports whether the envelope means that c needs no retry.
