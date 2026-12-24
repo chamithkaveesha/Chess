@@ -36,6 +36,7 @@ type FinishedGame struct {
 	Result      string
 	Reason      string
 	PGN         string
+	Unrated     bool // the ratings stay as they are
 	StartedAt   time.Time
 	EndedAt     time.Time
 }
@@ -84,8 +85,8 @@ func (db *DB) GetUser(ctx context.Context, id string) (User, error) {
 	return u, nil
 }
 
-// FinishGame stores a finished game and updates both players' ratings in one
-// transaction. Finishing the same game again changes nothing and returns the
+// FinishGame stores a finished game and, unless it is unrated, updates both
+// players' ratings in one transaction. Finishing the same game again changes nothing and returns the
 // stored ratings, so it is safe to retry.
 func (db *DB) FinishGame(ctx context.Context, g FinishedGame) (Ratings, error) {
 	var r Ratings
@@ -139,18 +140,21 @@ func finishGame(ctx context.Context, tx pgx.Tx, g FinishedGame) (Ratings, error)
 	}
 
 	r.WhiteBefore, r.BlackBefore = ratings[g.WhiteID], ratings[g.BlackID]
-	r.WhiteAfter, r.BlackAfter = rating.Update(r.WhiteBefore, r.BlackBefore, score)
+	r.WhiteAfter, r.BlackAfter = r.WhiteBefore, r.BlackBefore
+	if !g.Unrated {
+		r.WhiteAfter, r.BlackAfter = rating.Update(r.WhiteBefore, r.BlackBefore, score)
+	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO games (
 			id, white_id, black_id, time_control, result, reason,
 			white_rating_before, white_rating_after,
 			black_rating_before, black_rating_after,
-			pgn, started_at, ended_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+			pgn, started_at, ended_at, rated
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		g.ID, g.WhiteID, g.BlackID, g.TimeControl, g.Result, g.Reason,
 		r.WhiteBefore, r.WhiteAfter, r.BlackBefore, r.BlackAfter,
-		g.PGN, g.StartedAt, g.EndedAt,
+		g.PGN, g.StartedAt, g.EndedAt, !g.Unrated,
 	); err != nil {
 		return r, err
 	}

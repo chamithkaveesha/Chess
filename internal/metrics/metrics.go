@@ -1,8 +1,7 @@
 // Package metrics defines the Prometheus metrics and serves /metrics.
 //
 // Every server reports only its own part, so the sum over all servers is the
-// whole system. The dashboard is in deploy/grafana. Planned:
-// chess_engine_jobs_pending, together with the engine worker.
+// whole system. The dashboard is in deploy/grafana.
 package metrics
 
 import (
@@ -41,6 +40,12 @@ var (
 		Name:    "chess_matchmaking_wait_seconds",
 		Help:    "Time a player waited in the queue until their game started.",
 		Buckets: []float64{.25, .5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 300},
+	})
+
+	// EngineJobs, too, is 0 on all servers but the one that runs the matchmaker.
+	EngineJobs = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "chess_engine_jobs_pending",
+		Help: "Computer moves that no engine worker has started on yet.",
 	})
 
 	GamesFinished = promauto.NewCounterVec(prometheus.CounterOpts{

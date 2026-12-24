@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef } from 'react'
-import type { ClientMessage, Color, Position, RatingChange, ServerMessage, User } from './protocol'
+import type { ClientMessage, Color, Level, Position, RatingChange, ServerMessage, User } from './protocol'
 
 const TOKEN_KEY = 'chess.token'
 const RETRY_MS = 2000
@@ -114,6 +114,8 @@ function errorText(code: string, message: string): string {
       return 'That game has already started or no longer exists.'
     case 'opponent_away':
       return "The player who sent this link isn't connected right now. Reload to try again."
+    case 'computer_away':
+      return "The computer isn't available right now. Try again in a moment."
     default:
       return `Something went wrong: ${message}.`
   }
@@ -234,6 +236,7 @@ export function useChess() {
     findGame: () => send({ type: 'find_game', tc: TIME_CONTROL }),
     cancelFind: () => send({ type: 'cancel_find', tc: TIME_CONTROL }),
     createGame: () => send({ type: 'create_game', tc: TIME_CONTROL }),
+    playComputer: (level: Level) => send({ type: 'play_computer', tc: TIME_CONTROL, level }),
     resign: () => {
       if (state.position) send({ type: 'resign', game_id: state.position.game_id })
     },

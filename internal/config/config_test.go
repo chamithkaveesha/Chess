@@ -21,6 +21,7 @@ func TestLoad(t *testing.T) {
 				RedisURL:    "redis://localhost:6379/0",
 				LogLevel:    slog.LevelInfo,
 				InstanceID:  "test",
+				EnginePath:  "stockfish",
 			},
 		},
 		{
@@ -32,6 +33,7 @@ func TestLoad(t *testing.T) {
 				"LOG_LEVEL":    "DEBUG",
 				"AUTH_SECRET":  "secret",
 				"INSTANCE_ID":  "server-2",
+				"ENGINE_PATH":  "/opt/engine",
 			},
 			want: Config{
 				HTTPAddr:    ":9000",
@@ -40,6 +42,7 @@ func TestLoad(t *testing.T) {
 				LogLevel:    slog.LevelDebug,
 				AuthSecret:  "secret",
 				InstanceID:  "server-2",
+				EnginePath:  "/opt/engine",
 			},
 		},
 		{

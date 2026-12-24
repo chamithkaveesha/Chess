@@ -25,7 +25,7 @@ export function PlayerBar({ user, change, ms, receivedAt, running }: Props) {
   return (
     <div className="player">
       <span>
-        {user.name} <small>({change ? formatChange(change) : user.rating})</small>
+        {user.name} {!user.computer && <small>({change ? formatChange(change) : user.rating})</small>}
       </span>
       <span className={running ? 'clock running' : 'clock'}>{formatClock(left)}</span>
     </div>

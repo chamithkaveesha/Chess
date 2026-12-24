@@ -1,11 +1,17 @@
 import { useState } from 'react'
 import { Board } from './Board'
 import { PlayerBar } from './PlayerBar'
-import type { Color } from './protocol'
+import type { Color, Level } from './protocol'
 import { gameLink, useChess, type ChessState } from './useChess'
 
+const LEVELS: [Level, string][] = [
+  ['easy', 'Easy'],
+  ['medium', 'Medium'],
+  ['hard', 'Hard'],
+]
+
 function App() {
-  const { state, findGame, cancelFind, createGame, move, resign } = useChess()
+  const { state, findGame, cancelFind, createGame, playComputer, move, resign } = useChess()
   const { connected, user, searching, waitingFor, match, position, result, pendingMove, notice } = state
   const idle = connected && !searching && !waitingFor && (!match || result)
 
@@ -67,6 +73,19 @@ function App() {
           {idle && <button onClick={createGame}>Play a friend</button>}
         </div>
       )}
+      {idle && (
+        <div className="computer" role="group" aria-labelledby="computer">
+          <span id="computer">Play the computer</span>
+          <div className="actions">
+            {LEVELS.map(([level, name]) => (
+              <button key={level} onClick={() => playComputer(level)}>
+                {name}
+              </button>
+            ))}
+          </div>
+          <small>These games don't change your rating.</small>
+        </div>
+      )}
     </main>
   )
 }
@@ -97,7 +116,10 @@ function statusText({ connected, user, searching, waitingFor, match, position, r
   if (!connected) return user ? 'Connection lost. Reconnecting…' : 'Connecting…'
   if (searching) return 'Looking for an opponent near your rating…'
   if (waitingFor) return 'Waiting for your opponent…'
-  if (match && position) return position.turn === match.color ? 'Your turn.' : "Opponent's turn."
+  if (match && position) {
+    if (position.turn === match.color) return 'Your turn.'
+    return match.opponent.computer ? 'The computer is thinking…' : "Opponent's turn."
+  }
   return `You are playing as ${user?.name} (${user?.rating}).`
 }
 

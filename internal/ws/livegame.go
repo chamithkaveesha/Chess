@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chamithkaveesha/Chess/internal/bot"
 	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
 	"github.com/chamithkaveesha/Chess/internal/metrics"
@@ -18,6 +19,9 @@ const (
 	endSaveTimeout = 2 * time.Second
 	endSaveTries   = 3
 	commandBuffer  = 32
+
+	computerPause = 500 * time.Millisecond // so that its move does not come as a surprise
+	askAgainAfter = 3 * time.Second        // the engine worker may have died
 )
 
 // liveGame is a game that this server owns.
@@ -30,13 +34,23 @@ type liveGame struct {
 	ctx  context.Context // cancelled when the hub closes or we lose the lease
 	stop context.CancelFunc
 
+	// computer is the user id of the computer, or "" if two people play. poke
+	// tells playComputer that the position has changed.
+	computer string
+	poke     chan struct{}
+
 	// unsaved is set while Redis has an older position than the actor. Used
 	// only in the actor's goroutine.
 	unsaved bool
 }
 
 func (h *Hub) newLiveGame(rec store.LiveGame) (*liveGame, error) {
-	g := &liveGame{hub: h, rec: rec, in: make(chan command, commandBuffer)}
+	g := &liveGame{hub: h, rec: rec, in: make(chan command, commandBuffer), poke: make(chan struct{}, 1)}
+	for _, id := range []string{rec.White.ID, rec.Black.ID} {
+		if _, ok := bot.ByUserID(id); ok {
+			g.computer = id
+		}
+	}
 	var err error
 	g.actor, err = game.Restore(game.Config{
 		ID:          rec.ID,
@@ -44,6 +58,7 @@ func (h *Hub) newLiveGame(rec store.LiveGame) (*liveGame, error) {
 		Black:       game.Player{ID: rec.Black.ID, Name: rec.Black.Name},
 		TimeControl: rec.TimeControl,
 		StartedAt:   rec.StartedAt,
+		Unrated:     g.computer != "",
 	}, game.Saved{
 		Moves: rec.Position.Moves, White: rec.Position.White, Black: rec.Position.Black,
 	}, g.moved)
@@ -77,6 +92,9 @@ func (g *liveGame) run() {
 
 	var serving sync.WaitGroup
 	serving.Go(g.serve)
+	if g.computer != "" {
+		serving.Go(g.playComputer)
+	}
 	final, res := g.actor.Run(g.ctx)
 	g.stop()
 	serving.Wait()
@@ -101,11 +119,7 @@ func (g *liveGame) remove() {
 
 // serve announces the game to both players and answers their commands.
 func (g *liveGame) serve() {
-	_ = g.actor.Sync(g.ctx, func(st game.State) {
-		white, black := g.snapshot(g.rec.White.ID, st), g.snapshot(g.rec.Black.ID, st)
-		white.NewOwner, black.NewOwner = true, true
-		g.publish(white.to(g.rec.White.ID), black.to(g.rec.Black.ID))
-	})
+	_ = g.actor.Sync(g.ctx, g.announce)
 	for {
 		select {
 		case <-g.ctx.Done():
@@ -114,6 +128,62 @@ func (g *liveGame) serve() {
 			g.answer(c)
 		}
 	}
+}
+
+// announce sends the whole game to both players.
+func (g *liveGame) announce(st game.State) {
+	white, black := g.snapshot(g.rec.White.ID, st), g.snapshot(g.rec.Black.ID, st)
+	white.NewOwner, black.NewOwner = true, true
+	g.publish(white.to(g.rec.White.ID), black.to(g.rec.Black.ID))
+}
+
+// playComputer asks the engine workers for a move whenever it is the
+// computer's turn, and again if no move comes. The answer arrives as a command,
+// like any other move.
+func (g *liveGame) playComputer() {
+	next := time.NewTimer(computerPause)
+	defer next.Stop()
+	for {
+		select {
+		case <-g.ctx.Done():
+			return
+		case <-g.poke:
+			next.Reset(computerPause)
+			continue
+		case <-next.C:
+		}
+
+		ask, again := false, false
+		job := store.EngineJob{GameID: g.rec.ID, UserID: g.computer}
+		_ = g.actor.Sync(g.ctx, func(st game.State) {
+			if g.unsaved {
+				// Unlike a person, the computer does not send its move again.
+				if again = !g.savePosition(st); again {
+					return
+				}
+				g.announce(st)
+			}
+			ask = g.playerID(st.Turn) == g.computer
+			job.Moves = st.Moves
+		})
+		if ask {
+			ctx, cancel := context.WithTimeout(g.ctx, moveTimeout)
+			if err := g.hub.live.PushJob(ctx, job); err != nil && g.ctx.Err() == nil {
+				slog.Error("ask for a computer move", "game_id", g.rec.ID, "err", err)
+			}
+			cancel()
+		}
+		if ask || again {
+			next.Reset(askAgainAfter)
+		}
+	}
+}
+
+func (g *liveGame) playerID(s clock.Side) string {
+	if s == clock.White {
+		return g.rec.White.ID
+	}
+	return g.rec.Black.ID
 }
 
 // answer runs a command. An accepted move or resignation needs no answer of
@@ -139,6 +209,8 @@ func (g *liveGame) answer(c command) {
 			}
 			g.reply(c, g.snapshot(c.UserID, st))
 		})
+	case c.UserID == g.computer:
+		slog.Error("the computer's move was refused", "game_id", g.rec.ID, "ply", c.Ply, "uci", c.UCI, "err", err)
 	default:
 		g.reply(c, newEnvelope(newErrorMessage(toClientError(err))))
 	}
@@ -153,6 +225,10 @@ func (g *liveGame) reply(c command, e envelope) {
 // see moves that another server would know about.
 func (g *liveGame) moved(uci string, s game.State) {
 	slog.Debug("move", "game_id", g.rec.ID, "ply", s.Ply, "uci", uci)
+	select {
+	case g.poke <- struct{}{}:
+	default: // it has not seen the last one yet
+	}
 	if !g.savePosition(s) {
 		return // the player sends the move again, which saves again
 	}
@@ -211,7 +287,7 @@ func (g *liveGame) finish(final game.State, res game.Result) bool {
 	if !g.retry("save the result", func(ctx context.Context) (err error) {
 		r, err = h.db.FinishGame(ctx, store.FinishedGame{
 			ID: id, WhiteID: g.rec.White.ID, BlackID: g.rec.Black.ID, TimeControl: g.rec.TimeControl,
-			Result: res.Score, Reason: res.Reason, PGN: res.PGN,
+			Result: res.Score, Reason: res.Reason, PGN: res.PGN, Unrated: g.computer != "",
 			StartedAt: g.rec.StartedAt, EndedAt: res.EndedAt,
 		})
 		return err
@@ -230,13 +306,14 @@ func (g *liveGame) finish(final game.State, res game.Result) bool {
 
 	metrics.GamesFinished.WithLabelValues(res.Reason).Inc()
 
-	e := newEnvelope(gameOver{
-		Type: "game_over", position: newPosition(id, final), Result: res.Score, Reason: res.Reason,
-		Ratings: ratingChanges{
+	over := gameOver{Type: "game_over", position: newPosition(id, final), Result: res.Score, Reason: res.Reason}
+	if g.computer == "" {
+		over.Ratings = &ratingChanges{
 			White: ratingChange{r.WhiteBefore, r.WhiteAfter},
 			Black: ratingChange{r.BlackBefore, r.BlackAfter},
-		},
-	})
+		}
+	}
+	e := newEnvelope(over)
 	e.GameID, e.Ply, e.Over = id, final.Ply, true
 	g.publish(e.to(g.rec.White.ID), e.to(g.rec.Black.ID))
 	return true

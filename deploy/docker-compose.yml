@@ -3,7 +3,8 @@
 #
 # Nginx on http://localhost:8080 serves the web client and passes connections
 # on to 3 game servers, which share Redis and Postgres. Grafana on
-# http://localhost:3000 shows how they are doing. Planned: an engine worker.
+# http://localhost:3000 shows how they are doing. Two engine workers play the
+# computer's moves.
 name: chess
 
 services:
@@ -61,6 +62,21 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  # Plays the computer's moves with Stockfish, one at a time per worker.
+  engine-worker:
+    build:
+      context: ..
+      target: engine-worker
+    restart: on-failure
+    deploy:
+      replicas: 2
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: debug
+    depends_on:
       redis:
         condition: service_healthy
 
