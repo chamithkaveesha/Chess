@@ -9,6 +9,7 @@ import (
 
 	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
+	"github.com/chamithkaveesha/Chess/internal/metrics"
 	"github.com/chamithkaveesha/Chess/internal/store"
 )
 
@@ -95,6 +96,7 @@ func (g *liveGame) remove() {
 	g.hub.mu.Lock()
 	defer g.hub.mu.Unlock()
 	delete(g.hub.games, g.rec.ID)
+	metrics.ActiveGames.Dec()
 }
 
 // serve announces the game to both players and answers their commands.
@@ -225,6 +227,8 @@ func (g *liveGame) finish(final game.State, res game.Result) bool {
 	}) {
 		return false
 	}
+
+	metrics.GamesFinished.WithLabelValues(res.Reason).Inc()
 
 	e := newEnvelope(gameOver{
 		Type: "game_over", position: newPosition(id, final), Result: res.Score, Reason: res.Reason,

@@ -2,7 +2,7 @@
 
 A real-time multiplayer chess server in Go. The server validates every move and owns both clocks. Players are matched by Elo, can reconnect mid-game, and play across horizontally scaled instances that coordinate through Redis pub/sub. A game survives the loss of the instance that owns it. Play-vs-computer runs on a pool of Stockfish workers.
 
-> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Monitoring, Kubernetes and the bot are not built yet.
+> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Prometheus and Grafana show it live. Kubernetes and the bot are not built yet.
 
 ## Run it
 
@@ -12,7 +12,7 @@ docker compose up --build
 
 Open <http://localhost:8080> in two different browsers (or one normal and one private window) and click **Find a 5-minute game** in both.
 
-This starts Nginx with the web client, three game servers, PostgreSQL and Redis. To see a game survive, find its owner and kill it. The game goes on after about 10 seconds:
+This starts Nginx with the web client, three game servers, PostgreSQL, Redis, Prometheus and Grafana. To see a game survive, find its owner and kill it. The game goes on after about 10 seconds:
 
 ```sh
 docker compose logs server | grep "running game"   # the last line names the owner
@@ -20,6 +20,8 @@ docker kill chess-server-1                         # or -2, -3
 docker compose logs server | grep "taking over"    # who took the game, and from whom
 docker compose up -d                               # bring it back
 ```
+
+Watch it on the dashboard at <http://localhost:3000>: the dead server's games move to the others.
 
 ## How servers share the games
 
@@ -38,7 +40,19 @@ docker compose up -d                               # bring it back
 
 `cmd/server/crash_test.go` proves this with real processes: it kills one of three servers in the middle of 24 games, then the other two at once, and checks every move, clock and rating. In a typical run the games are back 7 to 11 seconds after the kill.
 
-Each server counts its takeovers in `chess_failovers_total`, and measures them from the last heartbeat in `chess_failover_seconds`, on `/metrics`.
+## Monitoring
+
+Every server reports its own numbers on `/metrics`, and Prometheus collects them every 5 seconds. Neither is reachable through Nginx.
+
+| Metric | What it tells |
+| --- | --- |
+| `chess_active_games`, `chess_connected_players` | Games and players on this server |
+| `chess_move_latency_seconds` | From receiving a move until it is checked, saved and sent back |
+| `chess_matchmaking_queue_size`, `chess_matchmaking_wait_seconds` | Players waiting, and how long it took to find an opponent |
+| `chess_games_finished_total` | Finished games by reason |
+| `chess_failovers_total`, `chess_failover_seconds` | Games taken over from a crashed server, and the time since its last heartbeat |
+
+The Grafana dashboard is [deploy/grafana/chess.json](deploy/grafana/chess.json). Changes made in the browser are not kept: export the dashboard and save it to that file. Counts over a time range are estimates, and a server that crashes takes the last few seconds of its numbers with it.
 
 ## Develop
 

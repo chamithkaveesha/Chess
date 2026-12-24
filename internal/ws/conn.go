@@ -39,6 +39,7 @@ type session struct {
 // pending is a command to a game's owner that has no answer yet.
 type pending struct {
 	command
+	since  time.Time // when the player asked for it
 	sentAt time.Time
 	tries  int
 }

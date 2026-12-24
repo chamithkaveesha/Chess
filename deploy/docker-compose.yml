@@ -2,8 +2,8 @@
 # (the root compose.yaml includes this file).
 #
 # Nginx on http://localhost:8080 serves the web client and passes connections
-# on to 3 game servers, which share Redis and Postgres. Planned: an engine
-# worker, Prometheus and Grafana.
+# on to 3 game servers, which share Redis and Postgres. Grafana on
+# http://localhost:3000 shows how they are doing. Planned: an engine worker.
 name: chess
 
 services:
@@ -73,5 +73,34 @@ services:
     depends_on:
       - server
 
+  # Both are open to anyone who can reach them, so only to this computer.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    environment:
+      # Everyone may look; the dashboard is changed in deploy/grafana/chess.json.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/chess.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana:/etc/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
+  promdata:

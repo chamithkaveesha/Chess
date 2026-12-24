@@ -171,14 +171,18 @@ func killServers(t *testing.T, rdb *redis.Client, games []*testGame, servers []*
 	}
 
 	// No game was taken over twice.
-	taken := 0
+	taken, active := 0, 0
 	for _, s := range servers {
 		if s.cmd != nil {
-			taken += s.failovers(t)
+			taken += s.metric(t, "chess_failovers_total")
+			active += s.metric(t, "chess_active_games")
 		}
 	}
 	if taken != len(orphans) {
 		t.Errorf("chess_failovers_total adds up to %d, want %d", taken, len(orphans))
+	}
+	if active != len(games) {
+		t.Errorf("chess_active_games adds up to %d, want %d", active, len(games))
 	}
 	slices.Sort(outages)
 	t.Logf("killed %v with %d games; the games were back after %.1f s to %.1f s, median %.1f s",
@@ -301,14 +305,15 @@ func (s *process) waitReady(t *testing.T) {
 	waitFor(t, s.name+" to start", 15*time.Second, func() bool { _, err := s.get("/healthz"); return err == nil })
 }
 
-func (s *process) failovers(t *testing.T) int {
+// metric returns the value of a metric that has no labels.
+func (s *process) metric(t *testing.T, name string) int {
 	t.Helper()
 	body, err := s.get("/metrics")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for l := range strings.Lines(body) {
-		if v, ok := strings.CutPrefix(l, "chess_failovers_total "); ok {
+		if v, ok := strings.CutPrefix(l, name+" "); ok {
 			n, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {
 				t.Fatal(err)
@@ -316,7 +321,7 @@ func (s *process) failovers(t *testing.T) int {
 			return n
 		}
 	}
-	t.Fatal("no chess_failovers_total in /metrics")
+	t.Fatalf("no %s in /metrics", name)
 	return 0
 }
 

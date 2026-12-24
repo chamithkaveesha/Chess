@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/chamithkaveesha/Chess/internal/auth"
@@ -722,6 +723,85 @@ func TestOnlyOneServerRunsTheMatchmaker(t *testing.T) {
 	if n := leaders(); n != 1 {
 		t.Errorf("%d servers lead, want 1", n)
 	}
+}
+
+// readMetrics returns the values of our metrics, and the number of observations
+// for histograms. All servers of a test share them.
+func readMetrics(t *testing.T) map[string]float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]float64{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			name := f.GetName()
+			for _, l := range m.GetLabel() {
+				name += " " + l.GetValue()
+			}
+			values[name] = m.GetGauge().GetValue() + m.GetCounter().GetValue() + float64(m.GetHistogram().GetSampleCount())
+		}
+	}
+	return values
+}
+
+func TestMetrics(t *testing.T) {
+	e := newEnv(t)
+	before := readMetrics(t)
+	want := func(when string, changes map[string]float64) {
+		t.Helper()
+		var wrong string
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			wrong = ""
+			now := readMetrics(t)
+			for name, change := range changes {
+				if got := now[name] - before[name]; got != change {
+					wrong += fmt.Sprintf(" %s changed by %v, want %v;", name, got, change)
+				}
+			}
+			if wrong == "" {
+				return
+			}
+		}
+		t.Errorf("%s:%s", when, wrong)
+	}
+
+	alice, _ := e.login("alice")
+	alice.send(msg{"type": "find_game", "tc": "5+0"})
+	alice.want("searching")
+	want("one player is waiting", map[string]float64{
+		"chess_connected_players": 1, "chess_matchmaking_queue_size 5+0": 1, "chess_active_games": 0,
+	})
+
+	bob, _ := e.login("bob")
+	bob.send(msg{"type": "find_game", "tc": "5+0"})
+	bob.want("searching")
+	m := bob.want("matched")
+	bob.want("state")
+	alice.want("matched")
+	alice.want("state")
+	white, black, id := alice, bob, m["game_id"].(string)
+	if m["color"] == "white" {
+		white, black = bob, alice
+	}
+	play(t, white, black, id, 0, "e2e4", "e7e5")
+	white.send(msg{"type": "move", "game_id": id, "ply": 3, "uci": "e4e5"})
+	white.wantError("illegal_move")
+	want("playing", map[string]float64{
+		"chess_connected_players": 2, "chess_matchmaking_queue_size 5+0": 0, "chess_active_games": 1,
+		"chess_matchmaking_wait_seconds": 2,
+		"chess_move_latency_seconds":     2, // without the illegal one
+	})
+
+	white.send(msg{"type": "resign", "game_id": id})
+	white.want("game_over")
+	_ = white.conn.CloseNow()
+	want("after the game", map[string]float64{
+		"chess_connected_players": 1, "chess_active_games": 0,
+		"chess_move_latency_seconds":        2,
+		"chess_games_finished_total resign": 1, "chess_games_finished_total checkmate": 0,
+	})
 }
 
 func TestManyGamesAtOnce(t *testing.T) {
