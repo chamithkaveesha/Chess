@@ -53,6 +53,8 @@ services:
       DATABASE_URL: postgres://chess:chess@postgres:5432/chess?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: debug
+      # Signs guest tokens. This default is for local use only.
+      AUTH_SECRET: ${AUTH_SECRET:-local-development-secret-do-not-deploy}
     ports:
       - "8080:8080"
     depends_on:

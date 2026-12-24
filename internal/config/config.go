@@ -14,6 +14,7 @@ type Config struct {
 	DatabaseURL string     // DATABASE_URL, PostgreSQL connection string
 	RedisURL    string     // REDIS_URL, e.g. redis://localhost:6379/0
 	LogLevel    slog.Level // LOG_LEVEL: debug, info, warn or error
+	AuthSecret  string     // AUTH_SECRET, signs guest tokens; empty means a random one per start
 	InstanceID  string     // INSTANCE_ID, defaults to the hostname (the pod name in Kubernetes)
 }
 
@@ -27,6 +28,7 @@ func load(getenv func(string) string) (Config, error) {
 		HTTPAddr:    envOr(getenv, "HTTP_ADDR", ":8080"),
 		DatabaseURL: envOr(getenv, "DATABASE_URL", "postgres://chess:chess@localhost:5432/chess?sslmode=disable"),
 		RedisURL:    envOr(getenv, "REDIS_URL", "redis://localhost:6379/0"),
+		AuthSecret:  getenv("AUTH_SECRET"),
 		InstanceID:  getenv("INSTANCE_ID"),
 	}
 
