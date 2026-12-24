@@ -84,7 +84,11 @@ func (h *Hub) Start() {
 	h.goTask(func() { h.every(h.live.OwnerTTL/renewsPerTTL, h.renew) })
 	h.goTask(func() { h.every(retryCheck, h.retryCommands) })
 	for tc := range h.timeControls {
-		h.goTask(func() { matchmaking.Run(h.ctx, lobby{hub: h, tc: tc}) })
+		h.goTask(func() {
+			l := &lobby{hub: h, tc: tc}
+			matchmaking.Run(h.ctx, l)
+			l.setLeader(false)
+		})
 	}
 }
 
@@ -684,20 +688,28 @@ func (h *Hub) renew() {
 
 // lobby is the matchmaker's view of the hub for one time control.
 type lobby struct {
-	hub *Hub
-	tc  string
+	hub    *Hub
+	tc     string
+	leader bool // as of the last Lead
 }
 
-func (l lobby) Lead(ctx context.Context) (bool, error) {
+func (l *lobby) Lead(ctx context.Context) (bool, error) {
 	leader, err := l.hub.live.Lead(ctx)
-	if !leader {
-		metrics.QueueSize.WithLabelValues(l.tc).Set(0) // the leader reports these
-		metrics.EngineJobs.Set(0)
-	}
+	l.setLeader(leader)
 	return leader, err
 }
 
-func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
+// setLeader clears the metrics that only the leader reports when this server
+// stops being it.
+func (l *lobby) setLeader(leader bool) {
+	if l.leader && !leader {
+		metrics.QueueSize.WithLabelValues(l.tc).Set(0)
+		metrics.EngineJobs.Set(0)
+	}
+	l.leader = leader
+}
+
+func (l *lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
 	queue, err := l.hub.live.Queue(ctx, l.tc)
 	if err != nil {
 		return nil, err
@@ -715,7 +727,7 @@ func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
 
 // Start starts a game for a pair. On failure both keep their place in the
 // queue, unless they left it themselves.
-func (l lobby) Start(ctx context.Context, a, b matchmaking.Player) {
+func (l *lobby) Start(ctx context.Context, a, b matchmaking.Player) {
 	err := l.hub.startGame(ctx, newUUID(), l.tc, a.ID, b.ID, store.FromQueue)
 	if err == nil {
 		for _, p := range []matchmaking.Player{a, b} {
