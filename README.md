@@ -27,6 +27,7 @@ Watch it on the dashboard at <http://localhost:3000>: the dead server's games mo
 
 - Nginx sends each new connection to any server. A player stays there until they disconnect.
 - Each game is run by one server, its **owner**, which holds a 10-second lease in Redis and keeps renewing it. Only the owner can save the game: Redis rejects writes from a server that has lost the lease.
+- A new game goes to the server with the fewest games. Redis checks this and hands out the lease in one step, so the games stay evenly spread even when many start at once.
 - A player's server passes moves to the owner over Redis pub/sub, and repeats them until there is an answer. The owner checks the move, saves the position and publishes it to both players' servers.
 - A server that shuts down hands its games over at once. If it crashes, the others take its games when the leases run out.
 - One server at a time, chosen by another lease, pairs the waiting players.
@@ -34,7 +35,7 @@ Watch it on the dashboard at <http://localhost:3000>: the dead server's games mo
 ### When a server crashes
 
 1. The owner renews its lease about every 3 seconds, and each time stamps a heartbeat in the game.
-2. After a crash the lease runs out. The other servers look for games without an owner every 2 seconds, and Redis lets exactly one of them take each game.
+2. After a crash the lease runs out. The other servers look for games without an owner every 2 seconds, and share them evenly: Redis lets exactly one server take each game.
 3. The new owner charges the player to move only up to the last heartbeat, not for the outage. A crash can give a player back up to about 3 seconds, but never cost them any.
 4. It sends both players the position. A move made during the outage was not lost: the player's server sends it again right away. A player who was connected to the dead server reconnects and plays the move again.
 

@@ -21,14 +21,20 @@ var (
 	ErrNoInvite = errors.New("invite does not exist")
 	// ErrNotOwner means another server runs the game now, or it has ended.
 	ErrNotOwner = errors.New("this server does not own the game")
+	// ErrTooBusy means another server has fewer games and should take this one.
+	ErrTooBusy = errors.New("another server has fewer games")
 )
 
 const (
 	keyActive = "games:active" // set of running game ids
 	keyJoined = "mm:joined"    // hash: player id -> join time in ms
 	keyLeader = "mm:leader"    // the server that runs the matchmaker
+	// keyServers is a sorted set of the servers that take games, by the time they
+	// were last heard of. The games of each are in the set server:{name}:games.
+	keyServers = "servers"
 
 	inviteTTL = time.Hour
+	aliveFor  = 3 * time.Second // after the last Beat
 )
 
 func keyGame(id string) string           { return "game:" + id }
@@ -189,15 +195,29 @@ func (l *Live) StartGame(ctx context.Context, g LiveGame, from StartFrom) error 
 // former owner, or ” if the game is new or was released, and the time since
 // the last heartbeat.
 //
-// KEYS: games:active, lease, game
-// ARGV: game id, this server, TTL in ms
+// If asked to, it leaves the game to a live server that has fewer games. Then it
+// returns only 'busy'.
+//
+// KEYS: games:active, lease, game, servers
+// ARGV: game id, this server, TTL in ms, 1 to leave it to a less busy server,
+// how long a server counts as alive in ms
 var claimGame = redis.NewScript(luaNow + `
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
 	return {}
 end
-if not redis.call('SET', KEYS[2], ARGV[2], 'NX', 'PX', ARGV[3]) then
+if redis.call('EXISTS', KEYS[2]) == 1 then
 	return {}
 end
+if ARGV[4] == '1' then
+	redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now - ARGV[5])
+	local mine = redis.call('SCARD', 'server:' .. ARGV[2] .. ':games')
+	for _, server in ipairs(redis.call('ZRANGE', KEYS[4], 0, -1)) do
+		if redis.call('SCARD', 'server:' .. server .. ':games') < mine then
+			return {'busy'}
+		end
+	end
+end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
 local g = redis.call('HMGET', KEYS[3], 'ply', 'turn_started_at', 'heartbeat_at', 'owner')
 local ply, started, beat = tonumber(g[1]), tonumber(g[2]), tonumber(g[3])
 local silent = 0
@@ -210,6 +230,10 @@ if ply and started and beat then
 	silent = math.max(0, now - beat)
 end
 redis.call('HSET', KEYS[3], 'turn_started_at', now, 'heartbeat_at', now, 'owner', ARGV[2])
+if g[4] then
+	redis.call('SREM', 'server:' .. g[4] .. ':games', ARGV[1])
+end
+redis.call('SADD', 'server:' .. ARGV[2] .. ':games', ARGV[1])
 return {g[4] or '', tostring(silent)}
 `)
 
@@ -217,13 +241,26 @@ return {g[4] or '', tostring(silent)}
 // server can succeed; the others get ErrNotOwner. If the former owner did not
 // release the game, crash says who it was.
 func (l *Live) ClaimGame(ctx context.Context, id string) (g LiveGame, crash *Crash, err error) {
-	res, err := claimGame.Run(ctx, l.rdb, []string{keyActive, keyOwner(id), keyGame(id)},
-		id, l.me, l.OwnerTTL.Milliseconds()).StringSlice()
+	return l.claim(ctx, id, false)
+}
+
+// ClaimGameIfLeastBusy is like ClaimGame, but returns ErrTooBusy if a live
+// server has fewer games. If all servers use it, the games are spread evenly.
+func (l *Live) ClaimGameIfLeastBusy(ctx context.Context, id string) (g LiveGame, crash *Crash, err error) {
+	return l.claim(ctx, id, true)
+}
+
+func (l *Live) claim(ctx context.Context, id string, ifLeastBusy bool) (g LiveGame, crash *Crash, err error) {
+	res, err := claimGame.Run(ctx, l.rdb, []string{keyActive, keyOwner(id), keyGame(id), keyServers},
+		id, l.me, l.OwnerTTL.Milliseconds(), ifLeastBusy, aliveFor.Milliseconds()).StringSlice()
 	if err != nil {
 		return LiveGame{}, nil, fmt.Errorf("claim game: %w", err)
 	}
-	if len(res) != 2 {
+	switch len(res) {
+	case 0:
 		return LiveGame{}, nil, ErrNotOwner
+	case 1:
+		return LiveGame{}, nil, ErrTooBusy
 	}
 	if res[0] != "" {
 		ms, err := strconv.ParseInt(res[1], 10, 64)
@@ -235,6 +272,27 @@ func (l *Live) ClaimGame(ctx context.Context, id string) (g LiveGame, crash *Cra
 	}
 	g, err = l.loadGame(ctx, id)
 	return g, crash, err
+}
+
+var beat = redis.NewScript(luaNow + `
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+return 'ok'
+`)
+
+// Beat tells the other servers that this one is alive and takes games.
+func (l *Live) Beat(ctx context.Context) error {
+	if err := beat.Run(ctx, l.rdb, []string{keyServers}, l.me).Err(); err != nil {
+		return fmt.Errorf("beat: %w", err)
+	}
+	return nil
+}
+
+// Leave tells the other servers that this one takes no more games.
+func (l *Live) Leave(ctx context.Context) error {
+	if err := l.rdb.ZRem(ctx, keyServers, l.me).Err(); err != nil {
+		return fmt.Errorf("leave: %w", err)
+	}
+	return nil
 }
 
 // renewGames extends the leases that ARGV[1] still holds, stamps the
@@ -289,6 +347,7 @@ var releaseGame = redis.NewScript(`
 if redis.call('GET', KEYS[1]) == ARGV[1] then
 	redis.call('DEL', KEYS[1])
 	redis.call('HDEL', KEYS[2], 'owner')
+	redis.call('SREM', 'server:' .. ARGV[1] .. ':games', ARGV[2])
 end
 return 'ok'
 `)
@@ -296,7 +355,7 @@ return 'ok'
 // ReleaseGame gives up this server's lease, so that another can claim the game
 // right away.
 func (l *Live) ReleaseGame(ctx context.Context, id string) error {
-	if err := releaseGame.Run(ctx, l.rdb, []string{keyOwner(id), keyGame(id)}, l.me).Err(); err != nil {
+	if err := releaseGame.Run(ctx, l.rdb, []string{keyOwner(id), keyGame(id)}, l.me, id).Err(); err != nil {
 		return fmt.Errorf("release game: %w", err)
 	}
 	return nil
@@ -362,6 +421,10 @@ for i = 4, 5 do
 	if redis.call('GET', KEYS[i]) == ARGV[1] then
 		redis.call('DEL', KEYS[i])
 	end
+end
+local owner = redis.call('HGET', KEYS[1], 'owner')
+if owner then
+	redis.call('SREM', 'server:' .. owner .. ':games', ARGV[1])
 end
 redis.call('SREM', KEYS[3], ARGV[1])
 redis.call('DEL', KEYS[1], KEYS[2])

@@ -351,6 +351,73 @@ func TestClaimAfterACrashChargesUpToTheHeartbeat(t *testing.T) {
 	}
 }
 
+func TestGamesGoToTheLeastBusyServer(t *testing.T) {
+	a, rdb := server(t)
+	b := store.NewLive(rdb, "s2")
+	ctx := t.Context()
+	n := 0
+	newGame := func() string {
+		t.Helper()
+		n++
+		white, black := fmt.Sprintf("w%d", n), fmt.Sprintf("b%d", n)
+		join(t, a, white, black)
+		g := liveGame(white, black)
+		if err := a.StartGame(ctx, g, store.FromQueue); err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+	claim := func(l *store.Live, id string, want error) {
+		t.Helper()
+		if _, _, err := l.ClaimGameIfLeastBusy(ctx, id); !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+	beat := func(l *store.Live) {
+		t.Helper()
+		if err := l.Beat(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beat(a)
+	beat(b)
+
+	first, second, third := newGame(), newGame(), newGame()
+	claim(a, first, nil)
+	claim(a, second, store.ErrTooBusy)
+	claim(b, second, nil)
+	claim(b, second, store.ErrNotOwner) // it has an owner already
+	claim(a, third, nil)                // both had one
+
+	// A game that ends, is released or changes hands counts no longer.
+	fourth := newGame()
+	claim(a, fourth, store.ErrTooBusy)
+	if err := a.EndGame(ctx, first, "w1", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ReleaseGame(ctx, third); err != nil {
+		t.Fatal(err)
+	}
+	claim(b, fourth, store.ErrTooBusy)
+	claim(a, fourth, nil)
+	rdb.Del(ctx, "game:"+fourth+":owner") // a is paused, and b takes over
+	if _, _, err := b.ClaimGame(ctx, fourth); err != nil {
+		t.Fatal(err)
+	}
+	claim(b, third, store.ErrTooBusy)
+
+	// Nobody waits for a server that has left or is dead.
+	if err := a.Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	claim(b, third, nil)
+	beat(a)
+	fifth := newGame()
+	claim(b, fifth, store.ErrTooBusy)
+	rdb.ZAdd(ctx, "servers", redis.Z{Member: rdb.ZRange(ctx, "servers", 0, -1).Val()[1], Score: 1})
+	claim(b, fifth, nil)
+}
+
 func TestRenewingIsAHeartbeat(t *testing.T) {
 	live, rdb := server(t)
 	ctx := t.Context()

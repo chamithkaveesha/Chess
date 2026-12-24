@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	mathrand "math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,10 @@ const (
 	retryLimit   = 10              // long enough for another server to take over a game
 	retryCheck   = 500 * time.Millisecond
 	sweepEvery   = 2 * time.Second // look for games without an owner
-	renewsPerTTL = 3               // renew leases this often per TTL
+	beatEvery    = time.Second     // tell the other servers that we take games
+	yieldTries   = 3               // leave a game to less busy servers this often
+	yieldFor     = 50 * time.Millisecond
+	renewsPerTTL = 3 // renew leases this often per TTL
 	ioTimeout    = 5 * time.Second
 )
 
@@ -72,6 +76,8 @@ func (h *Hub) Start() {
 		if err := h.bus.Subscribe(h.ctx, store.ChannelNewGames); err != nil && h.ctx.Err() == nil {
 			slog.Error("subscribe to new games", "err", err) // sweep finds them, only later
 		}
+		h.beat()
+		h.every(beatEvery, h.beat)
 	})
 	h.goTask(func() { h.sweep(); h.every(sweepEvery, h.sweep) })
 	h.goTask(func() { h.every(h.live.OwnerTTL/renewsPerTTL, h.renew) })
@@ -87,6 +93,13 @@ func (h *Hub) Close() {
 	h.mu.Lock()
 	h.closed = true
 	h.mu.Unlock()
+
+	// Before the games are up for grabs, or the others would leave them to us.
+	leaveCtx, cancelLeave := context.WithTimeout(context.Background(), moveTimeout)
+	defer cancelLeave()
+	if err := h.live.Leave(leaveCtx); err != nil {
+		slog.Warn("shutdown", "err", err) // they notice soon
+	}
 	h.cancel()
 	h.tasks.Wait()
 
@@ -123,7 +136,7 @@ func (h *Hub) every(d time.Duration, f func()) {
 // receive handles a pub/sub message. It must not block.
 func (h *Hub) receive(m store.Message) {
 	if m.Channel == store.ChannelNewGames {
-		h.goTask(func() { h.claim(string(m.Payload)) })
+		h.goTask(func() { h.take(string(m.Payload)) })
 		return
 	}
 
@@ -430,12 +443,15 @@ func (h *Hub) startGame(ctx context.Context, id, tc, userA, userB string, from s
 	return nil
 }
 
-// offer asks for a server to run a game. If the message gets lost, a sweep
-// finds the game.
-func (h *Hub) offer(ctx context.Context, gameID string) {
-	err := h.live.Publish(ctx, store.Message{Channel: store.ChannelNewGames, Payload: []byte(gameID)})
-	if err != nil {
-		slog.Warn("offer game", "game_id", gameID, "err", err)
+// offer asks for servers to run games. If the message gets lost, a sweep finds
+// the games.
+func (h *Hub) offer(ctx context.Context, gameIDs ...string) {
+	msgs := make([]store.Message, len(gameIDs))
+	for i, id := range gameIDs {
+		msgs[i] = store.Message{Channel: store.ChannelNewGames, Payload: []byte(id)}
+	}
+	if err := h.live.Publish(ctx, msgs...); err != nil {
+		slog.Warn("offer games", "game_ids", gameIDs, "err", err)
 	}
 }
 
@@ -514,7 +530,17 @@ func (h *Hub) retryCommands() {
 	}
 }
 
-// sweep takes over the games that no server runs.
+// beat keeps this server on the list of those that take games.
+func (h *Hub) beat() {
+	ctx, cancel := context.WithTimeout(h.ctx, beatEvery)
+	defer cancel()
+	if err := h.live.Beat(ctx); err != nil && h.ctx.Err() == nil {
+		slog.Warn("beat", "err", err)
+	}
+}
+
+// sweep finds the games that no server runs. It offers them to all servers, so
+// that they share the games of one that is gone.
 func (h *Hub) sweep() {
 	ctx, cancel := context.WithTimeout(h.ctx, ioTimeout)
 	defer cancel()
@@ -525,25 +551,52 @@ func (h *Hub) sweep() {
 		}
 		return
 	}
-	for _, id := range ids {
-		h.claim(id)
+	if len(ids) > 0 {
+		h.offer(ctx, ids...)
+		h.take(ids...)
 	}
 }
 
-// claim tries to become the owner of a game and runs it.
-func (h *Hub) claim(id string) {
+// take makes sure that games get an owner. Every server does this at the same
+// time, and leaves each game to the one with the fewest. If that one does not
+// react, because it has just crashed, any server will do.
+func (h *Hub) take(ids ...string) {
+	for range yieldTries {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return !h.claim(id, h.live.ClaimGameIfLeastBusy) })
+		if len(ids) == 0 {
+			return
+		}
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-time.After(yieldFor):
+		}
+	}
+	for _, id := range ids {
+		h.claim(id, h.live.ClaimGame)
+	}
+}
+
+type claimFunc func(ctx context.Context, id string) (store.LiveGame, *store.Crash, error)
+
+// claim tries to become the owner of a game and runs it. It reports whether the
+// game was left to a less busy server.
+func (h *Hub) claim(id string, try claimFunc) (left bool) {
 	ctx, cancel := context.WithTimeout(h.ctx, ioTimeout)
 	defer cancel()
 	h.mu.Lock()
 	busy := h.games[id] != nil // we lost it a moment ago and are still stopping
 	h.mu.Unlock()
 	if busy {
-		return
+		return false
 	}
 
-	rec, crash, err := h.live.ClaimGame(ctx, id)
+	rec, crash, err := try(ctx, id)
+	if errors.Is(err, store.ErrTooBusy) {
+		return true
+	}
 	if errors.Is(err, store.ErrNotOwner) {
-		return // another server was faster
+		return false // another server was faster
 	}
 	if crash != nil {
 		slog.Warn("taking over a game", "game_id", id, "from", crash.Server, "silent_ms", crash.Silent.Milliseconds())
@@ -555,7 +608,7 @@ func (h *Hub) claim(id string) {
 	}
 	if err != nil {
 		if h.ctx.Err() != nil {
-			return
+			return false
 		}
 		slog.Error("could not run game", "game_id", id, "err", err)
 		if rec.ID != "" {
@@ -565,17 +618,18 @@ func (h *Hub) claim(id string) {
 				slog.Error("remove broken game", "game_id", id, "err", err)
 			}
 		}
-		return
+		return false
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed || h.games[id] != nil {
-		return // the lease runs out and another server takes the game
+		return false // the lease runs out and another server takes the game
 	}
 	h.games[id] = g
 	metrics.ActiveGames.Inc()
 	h.tasks.Go(g.run)
+	return false
 }
 
 // renew extends the leases of this server's games and stops those it lost. It

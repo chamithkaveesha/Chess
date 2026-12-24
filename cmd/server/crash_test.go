@@ -92,9 +92,11 @@ func TestGamesSurviveKilledServers(t *testing.T) {
 		waitFor(t, "a game to start", 10*time.Second, func() bool { return len(g.log()) > 0 })
 	}
 
+	wantEven(t, rdb, games, 3)
 	time.Sleep(6 * time.Second)
 	first := mostSlowGames(owners(t, rdb, games))
 	killServers(t, rdb, games, servers, first)
+	wantEven(t, rdb, games, 2)
 
 	i := slices.IndexFunc(servers, func(s *process) bool { return s.name == first })
 	servers[i].start(t)
@@ -202,6 +204,18 @@ func owners(t *testing.T, rdb *redis.Client, games []*testGame) map[string][]*te
 		owned[name] = append(owned[name], g)
 	}
 	return owned
+}
+
+// wantEven checks that all servers have about the same number of games.
+func wantEven(t *testing.T, rdb *redis.Client, games []*testGame, servers int) {
+	t.Helper()
+	share := len(games) / servers
+	for name, owned := range owners(t, rdb, games) {
+		t.Logf("%s runs %d games", name, len(owned))
+		if len(owned) > share+2 {
+			t.Errorf("%s runs %d games, want about %d", name, len(owned), share)
+		}
+	}
 }
 
 func mostSlowGames(owned map[string][]*testGame) string {
