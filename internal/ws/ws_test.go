@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -802,6 +803,44 @@ func TestMetrics(t *testing.T) {
 		"chess_move_latency_seconds":        2,
 		"chess_games_finished_total resign": 1, "chess_games_finished_total checkmate": 0,
 	})
+}
+
+// wantEven checks that every running server has its share of the games.
+func (e *env) wantEven(games int) {
+	e.t.Helper()
+	var counts []int
+	total := 0
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		counts, total = nil, 0
+		for _, s := range e.servers {
+			if s != nil {
+				s.hub.mu.Lock()
+				counts = append(counts, len(s.hub.games))
+				total += len(s.hub.games)
+				s.hub.mu.Unlock()
+			}
+		}
+		if total == games {
+			break
+		}
+	}
+	if total != games || slices.Max(counts)-slices.Min(counts) > 2 {
+		e.t.Errorf("the servers run %v games, want %d in even shares", counts, games)
+	}
+}
+
+func TestGamesAreSpreadEvenly(t *testing.T) {
+	e := newEnv(t)
+	const games = 15
+	for i := range 2 * games {
+		c, _ := e.login(fmt.Sprintf("p%d", i))
+		c.send(msg{"type": "find_game", "tc": "5+0"})
+	}
+	e.wantEven(games)
+	e.stop(0)
+	e.wantEven(games)
+	e.crash(1)
+	e.wantEven(games) // all on the last server: nothing got lost
 }
 
 func TestManyGamesAtOnce(t *testing.T) {

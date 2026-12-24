@@ -21,9 +21,11 @@
 //     channel user:{id} of both players. Every server a player is connected to
 //     subscribes to that channel. It carries everything meant for the player,
 //     so messages about matching and about the game stay in order.
-//   - A new game is announced on games:unowned, and the first server to take
-//     its lease becomes the owner. All servers also look for games without an
-//     owner every 2 s, which picks up those of a server that is gone.
+//   - A new game is announced on games:unowned. The server with the fewest games
+//     takes its lease and becomes the owner. If that one does not react within
+//     150 ms, any other may. All servers also look for games without an owner
+//     every 2 s and announce them again, which spreads those of a server that is
+//     gone over the others.
 //   - The owner renews its lease and stamps a heartbeat in the game about every
 //     3 s. After a crash, the side to move is charged up to the last heartbeat
 //     and nobody for the outage. So a crash can give a player back up to 3 s,

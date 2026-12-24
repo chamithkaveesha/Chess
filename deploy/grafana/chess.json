@@ -918,7 +918,6 @@
         "orientation": "horizontal",
         "displayMode": "basic",
         "text": {
-          "titleSize": 13,
           "valueSize": 14
         },
         "valueMode": "text",
