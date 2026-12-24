@@ -61,7 +61,7 @@ func run() error {
 
 	secret := cfg.AuthSecret
 	if secret == "" {
-		log.Warn("AUTH_SECRET is not set: guest accounts will stop working when the server restarts")
+		log.Warn("AUTH_SECRET is not set: guest accounts work only on this server and until it restarts")
 		secret = rand.Text() + rand.Text()
 	}
 	signer, err := auth.NewSigner(secret)
@@ -70,11 +70,9 @@ func run() error {
 	}
 
 	users := store.NewDB(db)
-	hub := ws.NewHub(users, store.NewLive(rdb), signer)
+	hub := ws.NewHub(users, store.NewLive(rdb, cfg.InstanceID), signer)
 	defer hub.Close() // before db and rdb close: it still saves games
-	if err := hub.Start(ctx); err != nil {
-		return err
-	}
+	hub.Start()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/guest", auth.GuestHandler(users, signer))

@@ -2,7 +2,9 @@
 .github
 .env
 *.pdf
-deploy
+deploy/*
+!deploy/nginx.conf
 loadtest
-web
+web/node_modules
+web/dist
 README.md

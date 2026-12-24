@@ -10,4 +10,18 @@
 // from a shared link. Both kinds are rated.
 //
 // The client never decides legality or time.
+//
+// Any number of servers can share one Redis. A player may be connected to any
+// of them, and each game is run by one, its owner:
+//
+//   - The player's server publishes a command on game:{id}:in and repeats it
+//     every 2 s until there is an answer. Moves carry their ply, so repeating
+//     them is safe.
+//   - The owner applies it, saves the position and publishes the news on the
+//     channel user:{id} of both players. Every server a player is connected to
+//     subscribes to that channel. It carries everything meant for the player,
+//     so messages about matching and about the game stay in order.
+//   - A new game is announced on games:unowned, and the first server to take
+//     its lease becomes the owner. All servers also look for games without an
+//     owner every 2 s, which picks up those of a server that is gone.
 package ws

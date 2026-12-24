@@ -45,9 +45,9 @@ func Main(m *testing.M) int {
 	return m.Run()
 }
 
-// Open returns the stores, with Redis emptied. PostgreSQL is not: tests create
-// their own users. Tests that call Open must not run in parallel.
-func Open(t *testing.T) (*store.DB, *store.Live, *redis.Client) {
+// Open returns the database and an empty Redis. PostgreSQL is not emptied: tests
+// create their own users. Tests that call Open must not run in parallel.
+func Open(t *testing.T) (*store.DB, *redis.Client) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("integration test")
@@ -55,7 +55,7 @@ func Open(t *testing.T) (*store.DB, *store.Live, *redis.Client) {
 	if err := rdb.FlushDB(t.Context()).Err(); err != nil {
 		t.Fatal(err)
 	}
-	return store.NewDB(pool), store.NewLive(rdb), rdb
+	return store.NewDB(pool), rdb
 }
 
 func start() (stop func(), err error) {

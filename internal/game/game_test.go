@@ -158,7 +158,7 @@ func TestRejectedMoves(t *testing.T) {
 		{"out of turn", "w", 2, "d2d4", ErrNotYourTurn},
 		{"future ply", "b", 4, "e7e5", ErrWrongPly},
 		{"stranger", "x", 2, "e7e5", ErrNotAPlayer},
-		{"repeat of a played move", "w", 1, "e2e4", nil},
+		{"repeat of a played move", "w", 1, "e2e4", ErrAlreadyPlayed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
