@@ -23,7 +23,12 @@ type Clock struct {
 
 // New returns a clock with White's time already running.
 func New(initial time.Duration, now time.Time) Clock {
-	return Clock{left: [2]time.Duration{initial, initial}, started: now}
+	return Resume(initial, initial, White, now)
+}
+
+// Resume returns a clock with the given times left and turn's time running.
+func Resume(white, black time.Duration, turn Side, now time.Time) Clock {
+	return Clock{left: [2]time.Duration{white, black}, turn: turn, started: now}
 }
 
 // Left returns the side's remaining time, never below zero.

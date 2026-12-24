@@ -12,106 +12,154 @@ import (
 	"time"
 
 	"github.com/chamithkaveesha/Chess/internal/auth"
-	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
+	"github.com/chamithkaveesha/Chess/internal/matchmaking"
 	"github.com/chamithkaveesha/Chess/internal/store"
 )
 
-const (
-	inviteTTL    = time.Hour
-	saveAttempts = 3
-	saveTimeout  = 5 * time.Second
-)
+const inviteTTL = time.Hour
 
-// Store is the part of the store the hub needs.
-type Store interface {
-	GetUser(ctx context.Context, id string) (store.User, error)
-	SaveGame(ctx context.Context, g store.FinishedGame) error
-}
-
-// Hub connects players to games. In week 1 everything is in this process's
-// memory, so games are lost on restart; Redis takes over in weeks 2 and 3.
+// Hub connects players to games. Redis says who plays which game and keeps
+// every position, so games continue after a restart. The hub itself holds the
+// connections, the invites and the actors that run the games.
 //
-// Lock order: a game's actor calls the hub (through liveGame) and takes mu, so
-// code holding mu must never wait for an actor.
+// For now there can be only one server per Redis: each would resume and
+// run all the games.
+//
+// Lock order: queueMu, then mu. A game's actor takes mu (through liveGame), so
+// code holding mu must never wait for an actor, and it must not do I/O.
 type Hub struct {
-	store        Store
+	db           *store.DB
+	live         *store.Live
 	signer       *auth.Signer
 	timeControls map[string]time.Duration
 
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
-	games  sync.WaitGroup // running games, including saving their results
+	tasks  sync.WaitGroup // matchers and running games
+
+	// queueMu makes "is this player connected?" and the queue change that
+	// follows from it one step.
+	queueMu sync.Mutex
 
 	mu       sync.Mutex
 	closed   bool
 	sessions map[string]map[*session]struct{} // by user id; one per open tab
 	invites  map[string]invite                // by game id
-	playing  map[string]*liveGame             // by user id
+	games    map[string]*liveGame             // by game id; the ones running here
 }
 
 // invite is a game waiting for its second player.
 type invite struct {
-	host    store.User
+	hostID  string
 	tc      string
 	created time.Time
 }
 
-type liveGame struct {
-	hub          *Hub
-	id           string
-	tc           string
-	white, black store.User
-	actor        *game.Actor
-}
-
-func NewHub(s Store, signer *auth.Signer) *Hub {
+func NewHub(db *store.DB, live *store.Live, signer *auth.Signer) *Hub {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Hub{
-		store:        s,
+		db:           db,
+		live:         live,
 		signer:       signer,
 		timeControls: map[string]time.Duration{"5+0": 5 * time.Minute},
 		ctx:          ctx,
 		cancel:       cancel,
 		sessions:     map[string]map[*session]struct{}{},
 		invites:      map[string]invite{},
-		playing:      map[string]*liveGame{},
+		games:        map[string]*liveGame{},
 	}
 }
 
-// Close disconnects everyone, stops all games and waits until the results of
-// finished games are saved.
+// Start resumes the games that were running when the server stopped and starts
+// matchmaking. Call it before serving connections.
+func (h *Hub) Start(ctx context.Context) error {
+	ids, err := h.live.ActiveGames(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := h.resume(ctx, id); err != nil {
+			// One broken record must not keep the server down.
+			slog.Error("could not resume game", "game_id", id, "err", err)
+		}
+	}
+	for tc := range h.timeControls {
+		h.tasks.Go(func() { matchmaking.Run(h.ctx, lobby{hub: h, tc: tc}) })
+	}
+	return nil
+}
+
+func (h *Hub) resume(ctx context.Context, id string) error {
+	rec, err := h.live.LoadGame(ctx, id)
+	if err != nil {
+		return err
+	}
+	g, err := h.newLiveGame(rec)
+	if err != nil {
+		// It can never be played on. Remove it, or its players would count as
+		// playing forever.
+		return errors.Join(err, h.live.EndGame(ctx, id, rec.White.ID, rec.Black.ID))
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.games[id] = g
+	h.tasks.Go(g.run)
+	slog.Info("game resumed", "game_id", id, "ply", len(rec.Position.Moves))
+	return nil
+}
+
+// Close disconnects everyone and stops all games, which stay in Redis for the
+// next start. It waits until everything is saved.
 func (h *Hub) Close() {
 	h.mu.Lock()
 	h.closed = true
 	h.mu.Unlock()
 	h.cancel()
-	h.games.Wait()
+	h.tasks.Wait()
 }
 
 // attach registers a session and sends welcome, plus the running game if the
 // player has one.
-func (h *Hub) attach(ctx context.Context, s *session) {
+func (h *Hub) attach(ctx context.Context, s *session) error {
 	h.mu.Lock()
 	if h.sessions[s.user.ID] == nil {
 		h.sessions[s.user.ID] = map[*session]struct{}{}
 	}
 	h.sessions[s.user.ID][s] = struct{}{}
-
-	g := h.playing[s.user.ID]
-	msg := welcome{Type: "welcome", User: newUserInfo(s.user)}
-	if g != nil {
-		msg.GameID = g.id
-	}
-	s.send(msg)
-	if g != nil {
-		s.send(g.matchedFor(s.user.ID))
-	}
 	h.mu.Unlock()
 
-	if g != nil {
-		// If the game ends first, the session has already been sent game_over.
-		_ = g.actor.Sync(ctx, func(st game.State) { s.send(g.state(st)) })
+	// welcome must come first and must agree with everything sent after it. So
+	// messages before it are dropped, and if there were any, the player's game
+	// may have changed since we looked it up: look again.
+	for {
+		id, err := h.live.UserGame(ctx, s.user.ID)
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		if s.missed {
+			s.missed = false
+			h.mu.Unlock()
+			continue
+		}
+		g := h.games[id]
+		msg := welcome{Type: "welcome", User: newUserInfo(s.user)}
+		if g != nil {
+			msg.GameID = g.rec.ID
+		}
+		s.ready = true
+		s.send(msg)
+		if g != nil {
+			s.send(g.matchedFor(s.user.ID))
+		}
+		h.mu.Unlock()
+
+		if g != nil {
+			// If the game ends first, the session still gets game_over.
+			_ = g.actor.Sync(ctx, func(st game.State) { s.send(g.state(st)) })
+		}
+		return nil
 	}
 }
 
@@ -120,210 +168,252 @@ func (h *Hub) detach(s *session) {
 	defer h.mu.Unlock()
 	delete(h.sessions[s.user.ID], s)
 	if len(h.sessions[s.user.ID]) == 0 {
-		delete(h.sessions, s.user.ID)
+		delete(h.sessions, s.user.ID) // the lobby takes them out of the queue
 	}
 }
 
-func (h *Hub) handle(ctx context.Context, s *session, m clientMessage) {
-	switch m.Type {
-	case "create_game":
-		h.createGame(s, m.TC)
-	case "join_game":
-		h.joinGame(ctx, s, m.GameID)
-	case "move":
-		h.move(ctx, s, m)
-	default:
-		s.sendError(codeBadMessage, "unknown message type")
-	}
-}
-
-// createGame makes an invite. A player has at most one: a new invite replaces
-// the old one.
-func (h *Hub) createGame(s *session, tc string) {
-	if _, ok := h.timeControls[tc]; !ok {
-		s.sendError(codeBadMessage, "unsupported time control")
-		return
-	}
-
+func (h *Hub) connected(userID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.playing[s.user.ID] != nil {
-		s.sendError(codeAlreadyPlaying, "finish your current game first")
-		return
-	}
-	now := time.Now()
-	for id, inv := range h.invites {
-		if inv.host.ID == s.user.ID || now.Sub(inv.created) > inviteTTL {
-			delete(h.invites, id)
-		}
-	}
-	id := newUUID()
-	h.invites[id] = invite{host: s.user, tc: tc, created: now}
-	s.send(created{Type: "created", GameID: id, TC: tc})
-}
-
-func (h *Hub) joinGame(ctx context.Context, s *session, id string) {
-	g := h.startGame(s, id)
-	if g == nil {
-		return
-	}
-	slog.Info("game started", "game_id", id, "tc", g.tc, "white", g.white.ID, "black", g.black.ID)
-	_ = g.actor.Sync(ctx, func(st game.State) { g.broadcast(g.state(st)) })
-}
-
-// startGame turns an invite into a running game and tells both players. It
-// returns nil if it could not, after telling s why.
-func (h *Hub) startGame(s *session, id string) *liveGame {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	inv, ok := h.invites[id]
-	switch {
-	case h.closed:
-		return nil
-	case h.playing[s.user.ID] != nil:
-		s.sendError(codeAlreadyPlaying, "finish your current game first")
-		return nil
-	case !ok || time.Since(inv.created) > inviteTTL:
-		s.sendError(codeGameNotFound, "this game has already started or no longer exists")
-		return nil
-	case inv.host.ID == s.user.ID:
-		// The host reloaded the page: they are still waiting.
-		s.send(created{Type: "created", GameID: id, TC: inv.tc})
-		return nil
-	case len(h.sessions[inv.host.ID]) == 0:
-		s.sendError(codeOpponentAway, "the other player is not connected right now")
-		return nil
-	}
-
-	g := &liveGame{hub: h, id: id, tc: inv.tc, white: inv.host, black: s.user}
-	if mathrand.IntN(2) == 0 {
-		g.white, g.black = g.black, g.white
-	}
-	g.actor = game.New(game.Config{
-		ID:          id,
-		White:       game.Player{ID: g.white.ID, Name: g.white.Name},
-		Black:       game.Player{ID: g.black.ID, Name: g.black.Name},
-		TimeControl: g.tc,
-		Initial:     h.timeControls[g.tc],
-	}, g)
-
-	for inviteID, other := range h.invites {
-		if other.host.ID == g.white.ID || other.host.ID == g.black.ID {
-			delete(h.invites, inviteID)
-		}
-	}
-	for _, u := range []store.User{g.white, g.black} {
-		h.playing[u.ID] = g
-		h.sendTo(u.ID, g.matchedFor(u.ID))
-	}
-	h.games.Go(g.run)
-	return g
-}
-
-func (h *Hub) move(ctx context.Context, s *session, m clientMessage) {
-	h.mu.Lock()
-	g := h.playing[s.user.ID]
-	h.mu.Unlock()
-	if g == nil || g.id != m.GameID {
-		s.sendError(codeGameOver, "you are not playing this game, or it is over")
-		return
-	}
-	err := g.actor.Move(ctx, s.user.ID, m.Ply, m.UCI)
-	if err == nil || ctx.Err() != nil {
-		return
-	}
-	code := codeInternal
-	switch {
-	case errors.Is(err, game.ErrIllegalMove):
-		code = codeIllegalMove
-	case errors.Is(err, game.ErrNotYourTurn):
-		code = codeNotYourTurn
-	case errors.Is(err, game.ErrWrongPly):
-		code = codeWrongPly
-	case errors.Is(err, game.ErrGameOver):
-		code = codeGameOver
-	}
-	s.sendError(code, err.Error())
+	return len(h.sessions[userID]) > 0
 }
 
 // sendTo sends msg to every session of a user. The caller holds mu.
 func (h *Hub) sendTo(userID string, msg any) {
 	for s := range h.sessions[userID] {
-		s.send(msg)
+		if s.ready {
+			s.send(msg)
+		} else {
+			s.missed = true
+		}
 	}
 }
 
-// run plays the game and saves the result.
-func (g *liveGame) run() {
-	res := g.actor.Run(g.hub.ctx)
-	if res == nil {
-		slog.Warn("game stopped before it finished", "game_id", g.id)
+func (h *Hub) handle(ctx context.Context, s *session, m clientMessage) {
+	var err error
+	switch m.Type {
+	case "find_game":
+		err = h.findGame(ctx, s, m.TC)
+	case "cancel_find":
+		err = h.cancelFind(ctx, s, m.TC)
+	case "create_game":
+		err = h.createGame(ctx, s, m.TC)
+	case "join_game":
+		err = h.joinGame(ctx, s, m.GameID)
+	case "move", "resign":
+		err = h.play(ctx, s, m)
+	default:
+		err = clientError{codeBadMessage, "unknown message type"}
+	}
+	if err == nil || ctx.Err() != nil {
 		return
 	}
-	slog.Info("game finished", "game_id", g.id, "result", res.Score, "reason", res.Reason)
-
-	finished := store.FinishedGame{
-		ID: g.id, White: g.white, Black: g.black, TimeControl: g.tc,
-		Result: res.Score, Reason: res.Reason, PGN: res.PGN,
-		StartedAt: res.StartedAt, EndedAt: res.EndedAt,
+	var ce clientError
+	if !errors.As(err, &ce) {
+		ce = toClientError(err)
 	}
-	for attempt := 1; attempt <= saveAttempts; attempt++ {
-		// Not the hub's context: a shutdown must not lose the result.
-		ctx, cancel := context.WithTimeout(context.Background(), saveTimeout)
-		err := g.hub.store.SaveGame(ctx, finished)
-		cancel()
-		if err == nil {
-			return
-		}
-		slog.Error("save game", "game_id", g.id, "attempt", attempt, "err", err)
-		if attempt < saveAttempts {
-			time.Sleep(time.Duration(attempt) * time.Second)
-		}
+	if ce.code == codeInternal {
+		slog.Error("client message failed", "type", m.Type, "user_id", s.user.ID, "err", err)
 	}
-	slog.Error("game result lost", "game_id", g.id, "result", res.Score, "pgn", res.PGN)
+	s.send(errorMessage{Type: "error", Code: ce.code, Message: ce.message})
 }
 
-// Moved implements game.Listener.
-func (g *liveGame) Moved(uci string, s game.State) {
-	slog.Debug("move", "game_id", g.id, "ply", s.Ply, "uci", uci)
-	g.broadcast(moved{Type: "moved", position: newPosition(g.id, s), UCI: uci})
+func (h *Hub) checkTimeControl(tc string) error {
+	if _, ok := h.timeControls[tc]; !ok {
+		return clientError{codeBadMessage, "unsupported time control"}
+	}
+	return nil
 }
 
-// GameOver implements game.Listener. It sends game_over and frees the players
-// in one step, so a session that attaches sees either the message or no game.
-func (g *liveGame) GameOver(s game.State, r game.Result) {
-	h := g.hub
+func (h *Hub) findGame(ctx context.Context, s *session, tc string) error {
+	if err := h.checkTimeControl(tc); err != nil {
+		return err
+	}
+	user, err := h.db.GetUser(ctx, s.user.ID) // the rating may have changed since hello
+	if err != nil {
+		return err
+	}
+
+	h.queueMu.Lock()
+	defer h.queueMu.Unlock()
+	err = h.live.JoinQueue(ctx, tc, store.Waiting{UserID: user.ID, Rating: user.Rating, Joined: time.Now()})
+	if err != nil {
+		return err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	msg := gameOver{
-		Type: "game_over", position: newPosition(g.id, s), Result: r.Score, Reason: r.Reason,
+	h.dropInvites(user.ID)
+	h.sendTo(user.ID, searching{Type: "searching", TC: tc})
+	return nil
+}
+
+func (h *Hub) cancelFind(ctx context.Context, s *session, tc string) error {
+	if err := h.checkTimeControl(tc); err != nil {
+		return err
 	}
-	for _, id := range []string{g.white.ID, g.black.ID} {
-		h.sendTo(id, msg)
-		delete(h.playing, id)
+	if err := h.live.LeaveQueue(ctx, tc, s.user.ID); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sendTo(s.user.ID, searchCancelled{Type: "search_cancelled"})
+	return nil
+}
+
+// createGame makes an invite. A player has at most one, and does not search
+// for a game at the same time.
+func (h *Hub) createGame(ctx context.Context, s *session, tc string) error {
+	if err := h.checkTimeControl(tc); err != nil {
+		return err
+	}
+	playing, err := h.live.UserGame(ctx, s.user.ID)
+	if err != nil {
+		return err
+	}
+	if playing != "" {
+		return store.ErrPlaying
+	}
+	for tc := range h.timeControls {
+		if err := h.live.LeaveQueue(ctx, tc, s.user.ID); err != nil {
+			return err
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.dropInvites(s.user.ID)
+	id := newUUID()
+	h.invites[id] = invite{hostID: s.user.ID, tc: tc, created: time.Now()}
+	h.sendTo(s.user.ID, created{Type: "created", GameID: id, TC: tc})
+	return nil
+}
+
+// dropInvites removes a user's invites and all expired ones. The caller holds
+// mu.
+func (h *Hub) dropInvites(userID string) {
+	for id, inv := range h.invites {
+		if inv.hostID == userID || time.Since(inv.created) > inviteTTL {
+			delete(h.invites, id)
+		}
 	}
 }
 
-func (g *liveGame) broadcast(msg any) {
-	g.hub.mu.Lock()
-	defer g.hub.mu.Unlock()
-	g.hub.sendTo(g.white.ID, msg)
-	g.hub.sendTo(g.black.ID, msg)
+func (h *Hub) joinGame(ctx context.Context, s *session, id string) error {
+	h.mu.Lock()
+	inv, ok := h.invites[id]
+	h.mu.Unlock()
+	switch {
+	case !ok || time.Since(inv.created) > inviteTTL:
+		return clientError{codeGameNotFound, "this game has already started or no longer exists"}
+	case inv.hostID == s.user.ID:
+		// The host reloaded the page: they are still waiting.
+		s.send(created{Type: "created", GameID: id, TC: inv.tc})
+		return nil
+	case !h.connected(inv.hostID):
+		return clientError{codeOpponentAway, "the other player is not connected right now"}
+	}
+	// If two players open the link at once, only one can start game id: the
+	// host is then already playing.
+	return h.startGame(ctx, id, inv.tc, inv.hostID, s.user.ID, false)
 }
 
-func (g *liveGame) matchedFor(userID string) matched {
-	side, opponent := clock.White, g.black
-	if userID == g.black.ID {
-		side, opponent = clock.Black, g.white
+// startGame records a new game, runs it and tells both players. matched means
+// that the players come from the queue.
+func (h *Hub) startGame(ctx context.Context, id, tc, userA, userB string, matched bool) error {
+	white, err := h.db.GetUser(ctx, userA)
+	if err != nil {
+		return err
 	}
-	return matched{
-		Type: "matched", GameID: g.id, TC: g.tc, Color: colorName(side), Opponent: newUserInfo(opponent),
+	black, err := h.db.GetUser(ctx, userB)
+	if err != nil {
+		return err
 	}
+	if mathrand.IntN(2) == 0 {
+		white, black = black, white
+	}
+
+	now := time.Now()
+	initial := h.timeControls[tc]
+	rec := store.LiveGame{
+		ID: id, TimeControl: tc, White: white, Black: black, StartedAt: now,
+		Position: store.LivePosition{FEN: game.StartFEN, White: initial, Black: initial, At: now},
+	}
+	g, err := h.newLiveGame(rec)
+	if err != nil {
+		return err
+	}
+	if err := h.live.StartGame(ctx, rec, matched); err != nil {
+		return err
+	}
+	slog.Info("game started", "game_id", id, "tc", tc, "matched", matched, "white", white.ID, "black", black.ID)
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil // the next start resumes it
+	}
+	h.games[id] = g
+	h.dropInvites(white.ID)
+	h.dropInvites(black.ID)
+	h.sendTo(white.ID, g.matchedFor(white.ID))
+	h.sendTo(black.ID, g.matchedFor(black.ID))
+	h.tasks.Go(g.run)
+	h.mu.Unlock()
+
+	_ = g.actor.Sync(h.ctx, func(st game.State) { g.broadcast(g.state(st)) })
+	return nil
 }
 
-func (g *liveGame) state(s game.State) state {
-	return state{Type: "state", position: newPosition(g.id, s), Moves: s.Moves}
+// play handles the messages for a running game.
+func (h *Hub) play(ctx context.Context, s *session, m clientMessage) error {
+	h.mu.Lock()
+	g := h.games[m.GameID]
+	h.mu.Unlock()
+	if g == nil {
+		return game.ErrGameOver
+	}
+	if m.Type == "resign" {
+		return g.actor.Resign(ctx, s.user.ID)
+	}
+	return g.actor.Move(ctx, s.user.ID, m.Ply, m.UCI)
+}
+
+// lobby is the matchmaker's view of the hub for one time control.
+type lobby struct {
+	hub *Hub
+	tc  string
+}
+
+// Waiting returns the queued players who are connected and drops the others.
+func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
+	h := l.hub
+	h.queueMu.Lock()
+	defer h.queueMu.Unlock()
+	queue, err := h.live.Queue(ctx, l.tc)
+	if err != nil {
+		return nil, err
+	}
+	var players []matchmaking.Player
+	for _, w := range queue {
+		if !h.connected(w.UserID) {
+			if err := h.live.LeaveQueue(ctx, l.tc, w.UserID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		players = append(players, matchmaking.Player{ID: w.UserID, Rating: w.Rating, Joined: w.Joined})
+	}
+	return players, nil
+}
+
+// Start starts a game for a pair. On failure both keep their place in the
+// queue, unless they left it themselves.
+func (l lobby) Start(ctx context.Context, a, b matchmaking.Player) {
+	err := l.hub.startGame(ctx, newUUID(), l.tc, a.ID, b.ID, true)
+	if err == nil || ctx.Err() != nil || errors.Is(err, store.ErrNotQueued) || errors.Is(err, store.ErrPlaying) {
+		return
+	}
+	slog.Error("could not start a matched game", "a", a.ID, "b", b.ID, "err", err)
 }
 
 // newUUID returns a random (version 4) UUID. It doubles as the secret in the

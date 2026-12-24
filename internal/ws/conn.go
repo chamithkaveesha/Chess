@@ -23,9 +23,13 @@ const (
 
 // session is one authenticated connection.
 type session struct {
-	user  store.User
+	user  store.User // as of hello
 	out   chan []byte
 	close context.CancelFunc
+
+	// Guarded by Hub.mu; see Hub.attach.
+	ready  bool // welcome was sent
+	missed bool // a message was dropped because it was not
 }
 
 // send queues a message without blocking. A client too slow to keep up is
@@ -36,10 +40,6 @@ func (s *session) send(msg any) {
 	default:
 		s.close()
 	}
-}
-
-func (s *session) sendError(code, message string) {
-	s.send(errorMessage{Type: "error", Code: code, Message: message})
 }
 
 // ServeHTTP serves GET /ws. The library rejects browsers on other origins.
@@ -61,8 +61,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	s := &session{user: user, out: make(chan []byte, sendBuffer), close: cancel}
 	go s.write(ctx, conn)
-	h.attach(ctx, s)
 	defer h.detach(s)
+	if err := h.attach(ctx, s); err != nil {
+		slog.Error("attach", "user_id", user.ID, "err", err)
+		return // the client connects again
+	}
 
 	for {
 		_, data, err := conn.Read(ctx)
@@ -71,7 +74,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var m clientMessage
 		if err := json.Unmarshal(data, &m); err != nil {
-			s.sendError(codeBadMessage, "the message is not valid JSON")
+			s.send(errorMessage{Type: "error", Code: codeBadMessage, Message: "the message is not valid JSON"})
 			continue
 		}
 		h.handle(ctx, s, m)
@@ -101,7 +104,7 @@ func (h *Hub) hello(ctx context.Context, conn *websocket.Conn) (store.User, bool
 	if err != nil {
 		return refuse(codeBadToken, "invalid token")
 	}
-	user, err := h.store.GetUser(ctx, id)
+	user, err := h.db.GetUser(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return refuse(codeBadToken, "this account no longer exists")
 	}

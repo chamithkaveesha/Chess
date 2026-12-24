@@ -32,7 +32,7 @@ input {
 
 .game {
   /* Leave room for the heading and both clocks, so the board needs no scrolling. */
-  width: min(100%, 560px, max(280px, 100vh - 270px));
+  width: min(100%, 560px, max(280px, 100vh - 320px));
 }
 
 .board {
@@ -68,6 +68,13 @@ input {
 .clock.running {
   background: light-dark(#1b5e20, #a5d6a7);
   color: light-dark(#fff, #000);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
 }
 
 .invite {
