@@ -36,9 +36,9 @@ services:
 
   # Applies migrations/ once, then exits. The server waits for it to finish.
   migrate:
-    image: migrate/migrate:v4.20.1
-    volumes:
-      - ../migrations:/migrations:ro
+    build:
+      context: ..
+      target: migrate
     command:
       - -path=/migrations
       - -database=postgres://chess:chess@postgres:5432/chess?sslmode=disable
@@ -101,17 +101,17 @@ services:
   grafana:
     image: grafana/grafana:13.4.1
     environment:
-      # Everyone may look; the dashboard is changed in deploy/grafana/chess.json.
+      # Everyone may look; the dashboard is changed in helm/chess/files/dashboard.json.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
-      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/chess.json
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/dashboard.json
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana:/etc/dashboards:ro
+      - ./helm/chess/files:/etc/dashboards:ro
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

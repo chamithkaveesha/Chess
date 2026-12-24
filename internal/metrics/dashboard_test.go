@@ -13,7 +13,7 @@ import (
 // A renamed metric would leave an empty panel, which nobody notices until they
 // need it.
 func TestDashboardUsesExistingMetrics(t *testing.T) {
-	data, err := os.ReadFile("../../deploy/grafana/chess.json")
+	data, err := os.ReadFile("../../deploy/helm/chess/files/dashboard.json")
 	if err != nil {
 		t.Fatal(err)
 	}

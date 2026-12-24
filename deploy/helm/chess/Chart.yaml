@@ -1,0 +1,5 @@
+apiVersion: v2
+name: chess
+description: Game servers, engine workers and web client, with PostgreSQL, Redis, Prometheus and Grafana
+type: application
+version: 0.1.0

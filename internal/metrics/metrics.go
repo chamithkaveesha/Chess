@@ -1,7 +1,7 @@
 // Package metrics defines the Prometheus metrics and serves /metrics.
 //
 // Every server reports only its own part, so the sum over all servers is the
-// whole system. The dashboard is in deploy/grafana.
+// whole system. The dashboard is in deploy/helm/chess/files.
 package metrics
 
 import (

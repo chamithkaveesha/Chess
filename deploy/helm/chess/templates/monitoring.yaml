@@ -1,0 +1,146 @@
+# Neither is reachable from outside: use kubectl port-forward. The history is
+# lost when Prometheus restarts.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-prometheus
+  labels: {{- include "chess.labels" (list . "prometheus") | nindent 4 }}
+---
+# To find the server pods, however many there are.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-prometheus
+  labels: {{- include "chess.labels" (list . "prometheus") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-prometheus
+  labels: {{- include "chess.labels" (list . "prometheus") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-prometheus
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-prometheus
+  labels: {{- include "chess.labels" (list . "prometheus") | nindent 4 }}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+      scrape_timeout: 4s
+    scrape_configs:
+      - job_name: chess-server
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: [{{ .Release.Namespace }}] }
+            selectors:
+              - role: pod
+                label: app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=server
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_phase]
+            regex: Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-grafana
+  labels: {{- include "chess.labels" (list . "grafana") | nindent 4 }}
+data:
+  datasource.yml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        url: http://{{ .Release.Name }}-prometheus:9090
+        isDefault: true
+        jsonData: { timeInterval: 5s }
+  provider.yml: |
+    apiVersion: 1
+    providers:
+      - name: chess
+        type: file
+        options: { path: /etc/dashboards }
+  dashboard.json: |-
+    {{- .Files.Get "files/dashboard.json" | nindent 4 }}
+{{- range $app := list
+  (dict "name" "prometheus" "image" "prom/prometheus:v3.17.0" "port" 9090 "ready" "/-/ready" "memory" "512Mi")
+  (dict "name" "grafana" "image" "grafana/grafana:13.4.1" "port" 3000 "ready" "/api/health" "memory" "1Gi") }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-{{ $app.name }}
+  labels: {{- include "chess.labels" (list $ $app.name) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "chess.selector" (list $ $app.name) | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "chess.labels" (list $ $app.name) | nindent 8 }}
+    spec:
+      {{- if eq $app.name "prometheus" }}
+      serviceAccountName: {{ $.Release.Name }}-prometheus
+      {{- end }}
+      containers:
+        - name: {{ $app.name }}
+          image: {{ $app.image }}
+          {{- if eq $app.name "grafana" }}
+          env:
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }
+            - { name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true" }
+            - { name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /etc/dashboards/dashboard.json }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES, value: "false" }
+            - { name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true" }
+          {{- end }}
+          ports:
+            - { name: http, containerPort: {{ $app.port }} }
+          readinessProbe:
+            httpGet: { path: {{ $app.ready }}, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: {{ $app.memory }} }
+          volumeMounts:
+            {{- if eq $app.name "prometheus" }}
+            - { name: config, mountPath: /etc/prometheus }
+            {{- else }}
+            - { name: config, mountPath: /etc/dashboards/dashboard.json, subPath: dashboard.json }
+            - { name: config, mountPath: /etc/grafana/provisioning/datasources/chess.yml, subPath: datasource.yml }
+            - { name: config, mountPath: /etc/grafana/provisioning/dashboards/chess.yml, subPath: provider.yml }
+            {{- end }}
+      volumes:
+        - name: config
+          configMap: { name: {{ $.Release.Name }}-{{ $app.name }} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-{{ $app.name }}
+  labels: {{- include "chess.labels" (list $ $app.name) | nindent 4 }}
+spec:
+  selector: {{- include "chess.selector" (list $ $app.name) | nindent 4 }}
+  ports:
+    - { name: http, port: {{ $app.port }}, targetPort: http }
+{{- end }}

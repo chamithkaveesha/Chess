@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-server
+  labels: {{- include "chess.labels" (list . "server") | nindent 4 }}
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels: {{- include "chess.selector" (list . "server") | nindent 6 }}
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: {{- include "chess.labels" (list . "server") | nindent 8 }}
+    spec:
+      # Handing over the games takes a few seconds, more if Redis is slow.
+      terminationGracePeriodSeconds: 40
+      initContainers:
+        # All pods may do this at once: migrate takes a lock in the database.
+        - name: migrate
+          {{- include "chess.image" (list . "migrate") | nindent 10 }}
+          command: [sh, -c]
+          args:
+            - |
+              until nc -z {{ .Release.Name }}-postgres 5432 && nc -z {{ .Release.Name }}-redis 6379; do sleep 1; done
+              exec migrate -path=/migrations -database="$DATABASE_URL" up
+          env: {{- include "chess.databaseEnv" . | nindent 12 }}
+          securityContext: {{- include "chess.locked" . | nindent 12 }}
+      containers:
+        - name: server
+          {{- include "chess.image" (list . "server") | nindent 10 }}
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            {{- include "chess.databaseEnv" . | nindent 12 }}
+            - name: REDIS_URL
+              value: redis://{{ .Release.Name }}-redis:6379/0
+            - name: AUTH_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ .Release.Name }}-secrets, key: auth-secret }
+            - name: LOG_LEVEL
+              value: {{ .Values.server.logLevel }}
+          # No liveness probe: a crashed server is restarted anyway, and
+          # restarting all of them because Redis is down would only do harm.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 3
+            timeoutSeconds: 3
+          lifecycle:
+            preStop: # until no new connections are sent here
+              sleep: { seconds: 3 }
+          resources: {{- toYaml .Values.server.resources | nindent 12 }}
+          securityContext: {{- include "chess.locked" . | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-server
+  labels: {{- include "chess.labels" (list . "server") | nindent 4 }}
+spec:
+  selector: {{- include "chess.selector" (list . "server") | nindent 4 }}
+  ports:
+    - { name: http, port: 80, targetPort: http }

@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-engine-worker
+  labels: {{- include "chess.labels" (list . "engine-worker") | nindent 4 }}
+spec:
+  replicas: {{ .Values.engineWorker.replicas }}
+  selector:
+    matchLabels: {{- include "chess.selector" (list . "engine-worker") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "chess.labels" (list . "engine-worker") | nindent 8 }}
+    spec:
+      initContainers:
+        - name: wait-for-redis
+          {{- include "chess.image" (list . "migrate") | nindent 10 }}
+          command: [sh, -c, "until nc -z {{ .Release.Name }}-redis 6379; do sleep 1; done"]
+          securityContext: {{- include "chess.locked" . | nindent 12 }}
+      containers:
+        - name: engine-worker
+          {{- include "chess.image" (list . "engine-worker") | nindent 10 }}
+          env:
+            - name: REDIS_URL
+              value: redis://{{ .Release.Name }}-redis:6379/0
+            - name: LOG_LEVEL
+              value: {{ .Values.engineWorker.logLevel }}
+          resources: {{- toYaml .Values.engineWorker.resources | nindent 12 }}
+          securityContext: {{- include "chess.locked" . | nindent 12 }}
