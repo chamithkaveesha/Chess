@@ -1,18 +1,90 @@
-import { Chessboard } from 'react-chessboard'
-
-// The server owns the game: the client only renders the FEN it receives in
-// `state` and `moved` messages and sends moves back as UCI (e.g. "e2e4").
-const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+import { useState } from 'react'
+import { Board } from './Board'
+import { PlayerBar } from './PlayerBar'
+import type { Color } from './protocol'
+import { gameLink, useChess, type ChessState } from './useChess'
 
 function App() {
+  const { state, createGame, move } = useChess()
+  const { connected, user, waitingFor, match, position, result, pendingMove, notice } = state
+
   return (
     <main className="app">
       <h1>Chess</h1>
-      <div className="board">
-        <Chessboard options={{ position: START_FEN, allowDragging: false }} />
-      </div>
+      <p className="status" role="status">
+        {statusText(state)}
+      </p>
+      {notice && (
+        <p className="notice" role="alert">
+          {notice}
+        </p>
+      )}
+
+      {match && position && user && (
+        <section className="game">
+          <PlayerBar
+            user={match.opponent}
+            ms={position[`${other(match.color)}_ms`]}
+            receivedAt={position.receivedAt}
+            running={!result && position.turn !== match.color}
+          />
+          <Board
+            position={position}
+            color={match.color}
+            canMove={connected && !result && position.turn === match.color}
+            pendingMove={pendingMove}
+            onMove={move}
+          />
+          <PlayerBar
+            user={user}
+            ms={position[`${match.color}_ms`]}
+            receivedAt={position.receivedAt}
+            running={!result && position.turn === match.color}
+          />
+        </section>
+      )}
+
+      {waitingFor && <Invite link={gameLink(waitingFor)} />}
+      {connected && !waitingFor && (!match || result) && (
+        <button className="primary" onClick={createGame}>
+          {result ? 'New 5-minute game' : 'Create a 5-minute game'}
+        </button>
+      )}
     </main>
   )
+}
+
+function Invite({ link }: { link: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <section className="invite">
+      <label htmlFor="link">Send this link to your opponent:</label>
+      <div>
+        <input id="link" readOnly value={link} onFocus={(e) => e.target.select()} />
+        <button onClick={() => void navigator.clipboard.writeText(link).then(() => setCopied(true))}>
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <small>To try it alone, open the link in a private window or another browser.</small>
+    </section>
+  )
+}
+
+function statusText({ connected, user, waitingFor, match, position, result }: ChessState): string {
+  if (result && match) {
+    const reason = result.reason.replaceAll('_', ' ')
+    if (result.result === '1/2-1/2') return `Draw by ${reason}.`
+    const winner: Color = result.result === '1-0' ? 'white' : 'black'
+    return `You ${winner === match.color ? 'won' : 'lost'} by ${reason}.`
+  }
+  if (!connected) return user ? 'Connection lost. Reconnecting…' : 'Connecting…'
+  if (waitingFor) return 'Waiting for your opponent…'
+  if (match && position) return position.turn === match.color ? 'Your turn.' : "Opponent's turn."
+  return `You are playing as ${user?.name}.`
+}
+
+function other(color: Color): Color {
+  return color === 'white' ? 'black' : 'white'
 }
 
 export default App

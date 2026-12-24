@@ -30,6 +30,7 @@ func TestLoad(t *testing.T) {
 				"DATABASE_URL": "postgres://u:p@db:5432/x",
 				"REDIS_URL":    "redis://cache:6379/1",
 				"LOG_LEVEL":    "DEBUG",
+				"AUTH_SECRET":  "secret",
 				"INSTANCE_ID":  "server-2",
 			},
 			want: Config{
@@ -37,6 +38,7 @@ func TestLoad(t *testing.T) {
 				DatabaseURL: "postgres://u:p@db:5432/x",
 				RedisURL:    "redis://cache:6379/1",
 				LogLevel:    slog.LevelDebug,
+				AuthSecret:  "secret",
 				InstanceID:  "server-2",
 			},
 		},
