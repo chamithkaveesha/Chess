@@ -951,7 +951,7 @@
       "gridPos": {
         "x": 0,
         "y": 20,
-        "w": 8,
+        "w": 6,
         "h": 7
       },
       "targets": [
@@ -1017,9 +1017,9 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 8,
+        "x": 6,
         "y": 20,
-        "w": 8,
+        "w": 6,
         "h": 7
       },
       "targets": [
@@ -1116,16 +1116,84 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Average time to take over a game",
+      "title": "Computer moves waiting",
+      "description": "Moves of the computer that no engine worker has started on yet. If this stays above zero, add workers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 6,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(chess_engine_jobs_pending)",
+          "legendFormat": "waiting",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "pointSize": 8,
+            "spanNulls": false,
+            "lineInterpolation": "stepAfter",
+            "barWidthFactor": 0.7,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisSoftMax": 4,
+            "axisGridShow": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Average time to take over",
       "description": "From the last heartbeat of the crashed server until another one runs the game. It appears only after a crash.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 16,
+        "x": 18,
         "y": 20,
-        "w": 8,
+        "w": 6,
         "h": 7
       },
       "targets": [

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/chamithkaveesha/Chess/internal/bot"
 )
 
 var (
@@ -114,6 +116,9 @@ type StartFrom string
 const (
 	FromQueue  StartFrom = "queue"  // both players are in the queue
 	FromInvite StartFrom = "invite" // there is an invite with the game's id
+	// FromComputer means one of the players is the computer. It can play many
+	// games at once.
+	FromComputer StartFrom = "computer"
 )
 
 // luaNow sets now to the time in ms. Clocks are only ever compared with Redis'
@@ -129,11 +134,13 @@ local now = t[1] * 1000 + math.floor(t[2] / 1000)
 //
 // KEYS: game, games:active, both players' game keys, queue, mm:joined, invite,
 // both players' invite keys
-// ARGV: game id, both player ids, StartFrom, then the fields and values of the
-// game hash
+// ARGV: game id, both player ids, StartFrom, the computer's id or ”, then the
+// fields and values of the game hash
 var startGame = redis.NewScript(luaNow + `
-if redis.call('EXISTS', KEYS[3], KEYS[4]) > 0 then
-	return 'playing'
+for i = 2, 3 do
+	if ARGV[i] ~= ARGV[5] and redis.call('EXISTS', KEYS[i + 1]) == 1 then
+		return 'playing'
+	end
 end
 if ARGV[4] == 'queue' and not (redis.call('ZSCORE', KEYS[5], ARGV[2]) and redis.call('ZSCORE', KEYS[5], ARGV[3])) then
 	return 'not_queued'
@@ -149,18 +156,27 @@ for i = 8, 9 do
 		redis.call('DEL', KEYS[i], 'invite:' .. invite)
 	end
 end
-redis.call('HSET', KEYS[1], 'turn_started_at', now, 'heartbeat_at', now, unpack(ARGV, 5))
+redis.call('HSET', KEYS[1], 'turn_started_at', now, 'heartbeat_at', now, unpack(ARGV, 6))
 redis.call('SADD', KEYS[2], ARGV[1])
-redis.call('SET', KEYS[3], ARGV[1])
-redis.call('SET', KEYS[4], ARGV[1])
+for i = 2, 3 do
+	if ARGV[i] ~= ARGV[5] then
+		redis.call('SET', KEYS[i + 1], ARGV[1])
+	end
+end
 return 'ok'
 `)
 
 // StartGame records a new game, which then needs an owner: see ClaimGame. It
 // returns ErrPlaying, ErrNotQueued or ErrNoInvite if the game cannot start.
 func (l *Live) StartGame(ctx context.Context, g LiveGame, from StartFrom) error {
+	computer := ""
+	for _, id := range []string{g.White.ID, g.Black.ID} {
+		if _, ok := bot.ByUserID(id); ok {
+			computer = id
+		}
+	}
 	args := []any{
-		g.ID, g.White.ID, g.Black.ID, string(from),
+		g.ID, g.White.ID, g.Black.ID, string(from), computer,
 		"tc", g.TimeControl,
 		"started_at", g.StartedAt.UnixMilli(),
 		"white_id", g.White.ID, "white_name", g.White.Name, "white_rating", g.White.Rating,

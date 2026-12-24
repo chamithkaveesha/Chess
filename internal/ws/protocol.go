@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/chamithkaveesha/Chess/internal/bot"
 	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
 	"github.com/chamithkaveesha/Chess/internal/store"
@@ -15,7 +16,8 @@ import (
 type clientMessage struct {
 	Type   string `json:"type"`
 	Token  string `json:"token"`   // hello
-	TC     string `json:"tc"`      // find_game, cancel_find, create_game; e.g. "5+0"
+	TC     string `json:"tc"`      // find_game, cancel_find, create_game, play_computer; e.g. "5+0"
+	Level  string `json:"level"`   // play_computer: easy, medium or hard
 	GameID string `json:"game_id"` // join_game, move, resign
 	Ply    int    `json:"ply"`     // move: number of the half-move, from 1
 	UCI    string `json:"uci"`     // move, e.g. "e2e4" or "e7e8q"
@@ -29,6 +31,7 @@ const (
 	codeAlreadyPlaying = "already_playing"
 	codeGameNotFound   = "game_not_found"
 	codeOpponentAway   = "opponent_away"
+	codeComputerAway   = "computer_away"
 	codeIllegalMove    = "illegal_move"
 	codeNotYourTurn    = "not_your_turn"
 	codeWrongPly       = "wrong_ply"
@@ -76,10 +79,13 @@ type userInfo struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Rating int    `json:"rating"`
+	// Computer means the rating says nothing, and that the game is unrated.
+	Computer bool `json:"computer,omitempty"`
 }
 
 func newUserInfo(u store.User) userInfo {
-	return userInfo{ID: u.ID, Name: u.Name, Rating: u.Rating}
+	_, computer := bot.ByUserID(u.ID)
+	return userInfo{ID: u.ID, Name: u.Name, Rating: u.Rating, Computer: computer}
 }
 
 // welcome answers hello. If GameID is set, matched and state follow.
@@ -151,9 +157,9 @@ type moved struct {
 type gameOver struct {
 	Type string `json:"type"`
 	position
-	Result  string        `json:"result"` // "1-0", "0-1" or "1/2-1/2"
-	Reason  string        `json:"reason"`
-	Ratings ratingChanges `json:"ratings"`
+	Result  string         `json:"result"` // "1-0", "0-1" or "1/2-1/2"
+	Reason  string         `json:"reason"`
+	Ratings *ratingChanges `json:"ratings,omitempty"` // not for unrated games
 }
 
 type ratingChanges struct {
@@ -182,6 +188,14 @@ type command struct {
 	Seq     int    `json:"seq"` // tells the commands of a session apart
 	Ply     int    `json:"ply,omitempty"`
 	UCI     string `json:"uci,omitempty"`
+}
+
+// ComputerMove is an engine worker's answer to a job. The owner of the game
+// treats it like any other player's move.
+func ComputerMove(j store.EngineJob, uci string) store.Message {
+	return store.Message{Channel: store.ChannelGame(j.GameID), Payload: encode(command{
+		Kind: "move", GameID: j.GameID, UserID: j.UserID, Ply: len(j.Moves) + 1, UCI: uci,
+	})}
 }
 
 // envelope is what travels to a player's servers on the player's channel.

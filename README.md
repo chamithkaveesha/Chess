@@ -2,7 +2,7 @@
 
 A real-time multiplayer chess server in Go. The server validates every move and owns both clocks. Players are matched by Elo, can reconnect mid-game, and play across horizontally scaled instances that coordinate through Redis pub/sub. A game survives the loss of the instance that owns it. Play-vs-computer runs on a pool of Stockfish workers.
 
-> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Prometheus and Grafana show it live. Kubernetes and the bot are not built yet.
+> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Prometheus and Grafana show it live. You can also play Stockfish at three levels. Kubernetes is not built yet.
 
 ## Run it
 
@@ -10,9 +10,9 @@ A real-time multiplayer chess server in Go. The server validates every move and 
 docker compose up --build
 ```
 
-Open <http://localhost:8080> in two different browsers (or one normal and one private window) and click **Find a 5-minute game** in both.
+Open <http://localhost:8080> in two different browsers (or one normal and one private window) and click **Find a 5-minute game** in both. Alone, choose a level under **Play the computer**.
 
-This starts Nginx with the web client, three game servers, PostgreSQL, Redis, Prometheus and Grafana. To see a game survive, find its owner and kill it. The game goes on after about 10 seconds:
+This starts Nginx with the web client, three game servers, two engine workers, PostgreSQL, Redis, Prometheus and Grafana. To see a game survive, find its owner and kill it. The game goes on after about 10 seconds:
 
 ```sh
 docker compose logs server | grep "running game"   # the last line names the owner
@@ -41,6 +41,13 @@ Watch it on the dashboard at <http://localhost:3000>: the dead server's games mo
 
 `cmd/server/crash_test.go` proves this with real processes: it kills one of three servers in the middle of 24 games, then the other two at once, and checks every move, clock and rating. In a typical run the games are back 7 to 11 seconds after the kill.
 
+## Playing the computer
+
+- When it is the computer's turn, the game's owner puts a job on the Redis list `engine:jobs`. An engine worker takes it, asks Stockfish for a move and sends that to the owner, which checks it like any other move.
+- Workers are separate from the game servers and can be scaled on their own, so heavy thinking never slows down other games.
+- If a worker dies with a job, the owner asks again after 3 seconds. Moves carry their number, so a second answer does no harm.
+- The levels differ in Stockfish's skill, depth and time: see [internal/bot](internal/bot/bot.go). These games are unrated.
+
 ## Monitoring
 
 Every server reports its own numbers on `/metrics`, and Prometheus collects them every 5 seconds. Neither is reachable through Nginx.
@@ -51,6 +58,7 @@ Every server reports its own numbers on `/metrics`, and Prometheus collects them
 | `chess_move_latency_seconds` | From receiving a move until it is checked, saved and sent back |
 | `chess_matchmaking_queue_size`, `chess_matchmaking_wait_seconds` | Players waiting, and how long it took to find an opponent |
 | `chess_games_finished_total` | Finished games by reason |
+| `chess_engine_jobs_pending` | Moves of the computer waiting for an engine worker |
 | `chess_failovers_total`, `chess_failover_seconds` | Games taken over from a crashed server, and the time since its last heartbeat |
 
 The Grafana dashboard is [deploy/grafana/chess.json](deploy/grafana/chess.json). Changes made in the browser are not kept: export the dashboard and save it to that file. Counts over a time range are estimates, and a server that crashes takes the last few seconds of its numbers with it.
@@ -62,6 +70,7 @@ Needs Go 1.27+, Node 24+ and Docker.
 ```sh
 docker compose up -d postgres redis migrate   # dependencies only
 go run ./cmd/server                           # one server on :8080; stop the Compose stack's `web` first
+go run ./cmd/engine-worker                    # to play the computer; needs Stockfish
 cd web && npm install && npm run dev          # client on :5173, proxies /api and /ws to :8080
 go test ./...                                 # all tests; needs Docker for real Postgres and Redis
 go test -short ./...                          # unit tests only, no Docker
@@ -74,7 +83,7 @@ Settings come from environment variables; see [.env.example](.env.example).
 | Path | What it holds |
 | --- | --- |
 | `cmd/server` | Game server: HTTP, WebSockets, game owners, matchmaker, failover sweeper |
-| `cmd/engine-worker` | Stockfish worker that takes jobs from Redis |
+| `cmd/engine-worker`, `internal/engine` | Stockfish worker that takes jobs from Redis, and its UCI client |
 | `internal/game`, `clock`, `rating` | Core rules, clocks and Elo. No Redis or network code, so they can be unit tested on their own |
 | `internal/store` | All Redis and PostgreSQL access |
 | `internal/testenv` | PostgreSQL and Redis in Docker for the integration tests |

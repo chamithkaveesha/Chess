@@ -2,12 +2,13 @@
 // and defines the JSON protocol. Every message has a "type" field.
 //
 // Client to server: hello, find_game, cancel_find, create_game, join_game,
-// move, resign.
+// play_computer, move, resign.
 // Server to client: welcome, searching, search_cancelled, created, matched,
 // state, moved, game_over, error.
 //
 // find_game matches players by rating; create_game and join_game start a game
-// from a shared link. Both kinds are rated.
+// from a shared link. Both kinds are rated. play_computer starts an unrated game
+// against Stockfish.
 //
 // The client never decides legality or time.
 //
@@ -30,4 +31,7 @@
 //     3 s. After a crash, the side to move is charged up to the last heartbeat
 //     and nobody for the outage. So a crash can give a player back up to 3 s,
 //     but never cost them any time.
+//   - When it is the computer's turn, the owner puts a job on the list
+//     engine:jobs. An engine worker answers with a move command. Without an
+//     answer the owner asks again after 3 s.
 package ws

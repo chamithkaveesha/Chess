@@ -805,6 +805,104 @@ func TestMetrics(t *testing.T) {
 	})
 }
 
+func TestPlayComputer(t *testing.T) {
+	e := newEnv(t)
+	alice, _ := e.login("alice")
+	start := msg{"type": "play_computer", "tc": "5+0", "level": "easy"}
+	alice.send(start)
+	alice.wantError("computer_away") // no engine worker
+
+	worker := store.NewLive(e.rdb, "worker")
+	if err := worker.EngineBeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	alice.send(msg{"type": "play_computer", "tc": "5+0", "level": "godlike"})
+	alice.wantError("bad_message")
+	alice.send(start)
+	m := alice.want("matched")
+	if opp := m["opponent"].(msg); opp["computer"] != true || opp["name"] != "Computer (easy)" {
+		t.Errorf("unexpected opponent %v", opp)
+	}
+	alice.want("state")
+
+	id := m["game_id"].(string)
+	line := []string{"f2f3", "e7e5", "g2g4", "d8h4"}
+	lost := false
+	for i, uci := range line {
+		if (i%2 == 0) == (m["color"] == "white") {
+			alice.send(msg{"type": "move", "game_id": id, "ply": i + 1, "uci": uci})
+		} else {
+			job := nextJob(t, worker)
+			if !lost { // the first worker dies; the owner must ask again
+				lost = true
+				job = nextJob(t, worker)
+			}
+			if job.GameID != id || !slices.Equal(job.Moves, line[:i]) {
+				t.Fatalf("unexpected job %+v at ply %d", job, i+1)
+			}
+			for range 2 { // two workers may answer the same job
+				if err := worker.Publish(t.Context(), ComputerMove(job, uci)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if m := alice.want("moved"); m["uci"] != uci {
+			t.Fatalf("got %v, want %s", m, uci)
+		}
+	}
+	if over := alice.want("game_over"); over["result"] != "0-1" || over["ratings"] != nil {
+		t.Errorf("got %v, want 0-1 without new ratings", over)
+	}
+	if u, err := e.db.GetUser(t.Context(), e.user("alice").ID); err != nil || u.Rating != 1200 {
+		t.Errorf("alice has rating %d, %v; want 1200", u.Rating, err)
+	}
+}
+
+func nextJob(t *testing.T, worker *store.Live) store.EngineJob {
+	t.Helper()
+	for range 6 {
+		if job, ok, err := worker.NextJob(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if ok {
+			return job
+		}
+	}
+	t.Fatal("no job for the engine")
+	return store.EngineJob{}
+}
+
+// A server crashes while the computer is thinking: the next owner asks again.
+func TestComputerGameSurvivesACrash(t *testing.T) {
+	e := newEnv(t)
+	worker := store.NewLive(e.rdb, "worker")
+	if err := worker.EngineBeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	alice, _ := e.login("alice")
+	alice.send(msg{"type": "play_computer", "tc": "5+0", "level": "hard"})
+	m := alice.want("matched")
+	alice.want("state")
+	id, ply := m["game_id"].(string), 1
+	if m["color"] == "white" {
+		alice.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
+		alice.want("moved")
+		ply = 2
+	}
+	nextJob(t, worker) // gets lost
+	owner := e.owner(id)
+	e.crash(owner)
+	if alice.server == owner {
+		alice, _ = e.login("alice")
+	}
+	uci := []string{"e2e4", "e7e5"}[ply-1]
+	if err := worker.Publish(t.Context(), ComputerMove(nextJob(t, worker), uci)); err != nil {
+		t.Fatal(err)
+	}
+	if m := alice.until("moved"); m["uci"] != uci || m["ply"] != float64(ply) {
+		t.Errorf("got %v, want ply %d %s", m, ply, uci)
+	}
+}
+
 // wantEven checks that every running server has its share of the games.
 func (e *env) wantEven(games int) {
 	e.t.Helper()

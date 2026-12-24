@@ -51,6 +51,7 @@ type Config struct {
 	TimeControl string        // as shown to players, e.g. "5+0"
 	Initial     time.Duration // starting time for each side
 	StartedAt   time.Time
+	Unrated     bool // only for the PGN
 }
 
 // Saved is what it takes to continue a game: see Restore.
@@ -299,8 +300,12 @@ func (a *Actor) timeout(now time.Time) {
 
 func (a *Actor) finish(now time.Time, reason string) {
 	score := a.board.Outcome().String()
+	event := "Rated game"
+	if a.cfg.Unrated {
+		event = "Casual game"
+	}
 	for _, tag := range [][2]string{
-		{"Event", "Rated game"},
+		{"Event", event},
 		{"Date", a.cfg.StartedAt.UTC().Format("2006.01.02")},
 		{"White", a.cfg.White.Name},
 		{"Black", a.cfg.Black.Name},

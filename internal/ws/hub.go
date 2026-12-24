@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chamithkaveesha/Chess/internal/auth"
+	"github.com/chamithkaveesha/Chess/internal/bot"
 	"github.com/chamithkaveesha/Chess/internal/game"
 	"github.com/chamithkaveesha/Chess/internal/matchmaking"
 	"github.com/chamithkaveesha/Chess/internal/metrics"
@@ -331,6 +332,8 @@ func (h *Hub) handle(ctx context.Context, s *session, m clientMessage) {
 		err = h.createGame(ctx, s, m.TC)
 	case "join_game":
 		err = h.joinGame(ctx, s, m.GameID)
+	case "play_computer":
+		err = h.playComputer(ctx, s, m.TC, m.Level)
 	case "move", "resign":
 		err = h.play(ctx, s, m)
 	default:
@@ -410,6 +413,24 @@ func (h *Hub) joinGame(ctx context.Context, s *session, id string) error {
 		return clientError{codeOpponentAway, "the other player is not connected right now"}
 	}
 	return h.startGame(ctx, id, inv.TimeControl, inv.HostID, s.user.ID, store.FromInvite)
+}
+
+func (h *Hub) playComputer(ctx context.Context, s *session, tc, levelName string) error {
+	if err := h.checkTimeControl(tc); err != nil {
+		return err
+	}
+	level, ok := bot.ByName(levelName)
+	if !ok {
+		return clientError{codeBadMessage, "unknown level"}
+	}
+	alive, err := h.live.EngineAlive(ctx)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		return clientError{codeComputerAway, "the computer is not available right now"}
+	}
+	return h.startGame(ctx, newUUID(), tc, s.user.ID, level.UserID, store.FromComputer)
 }
 
 // startGame records a new game and offers it to all servers. The one that
@@ -670,7 +691,8 @@ type lobby struct {
 func (l lobby) Lead(ctx context.Context) (bool, error) {
 	leader, err := l.hub.live.Lead(ctx)
 	if !leader {
-		metrics.QueueSize.WithLabelValues(l.tc).Set(0) // the leader reports it
+		metrics.QueueSize.WithLabelValues(l.tc).Set(0) // the leader reports these
+		metrics.EngineJobs.Set(0)
 	}
 	return leader, err
 }
@@ -681,6 +703,9 @@ func (l lobby) Waiting(ctx context.Context) ([]matchmaking.Player, error) {
 		return nil, err
 	}
 	metrics.QueueSize.WithLabelValues(l.tc).Set(float64(len(queue)))
+	if jobs, err := l.hub.live.PendingJobs(ctx); err == nil {
+		metrics.EngineJobs.Set(float64(jobs))
+	}
 	players := make([]matchmaking.Player, len(queue))
 	for i, w := range queue {
 		players[i] = matchmaking.Player{ID: w.UserID, Rating: w.Rating, Joined: w.Joined}

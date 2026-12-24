@@ -16,6 +16,7 @@ type Config struct {
 	LogLevel    slog.Level // LOG_LEVEL: debug, info, warn or error
 	AuthSecret  string     // AUTH_SECRET, signs guest tokens; empty means a random one per start
 	InstanceID  string     // INSTANCE_ID, defaults to the hostname (the pod name in Kubernetes)
+	EnginePath  string     // ENGINE_PATH, the Stockfish program for the engine worker
 }
 
 // Load reads the configuration from the process environment.
@@ -30,6 +31,7 @@ func load(getenv func(string) string) (Config, error) {
 		RedisURL:    envOr(getenv, "REDIS_URL", "redis://localhost:6379/0"),
 		AuthSecret:  getenv("AUTH_SECRET"),
 		InstanceID:  getenv("INSTANCE_ID"),
+		EnginePath:  envOr(getenv, "ENGINE_PATH", "stockfish"),
 	}
 
 	if err := cfg.LogLevel.UnmarshalText([]byte(envOr(getenv, "LOG_LEVEL", "info"))); err != nil {

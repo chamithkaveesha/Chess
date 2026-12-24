@@ -13,6 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/chamithkaveesha/Chess/internal/bot"
 	"github.com/chamithkaveesha/Chess/internal/store"
 	"github.com/chamithkaveesha/Chess/internal/testenv"
 )
@@ -87,6 +88,26 @@ func TestFinishGameUpdatesRatingsOnce(t *testing.T) {
 	wg.Wait()
 	wantRating(t, db, white, 1184)
 	wantRating(t, db, black, 1216)
+}
+
+func TestUnratedGameKeepsTheRatings(t *testing.T) {
+	db, _ := testenv.Open(t)
+	level, _ := bot.ByName("hard")
+	computer, err := db.GetUser(t.Context(), level.UserID)
+	if err != nil {
+		t.Fatalf("the computer has no account: %v", err)
+	}
+	u := newUser(t, db)
+	g := finished(u, computer, "1-0")
+	g.Unrated = true
+	want := store.Ratings{WhiteBefore: 1200, WhiteAfter: 1200, BlackBefore: 1200, BlackAfter: 1200}
+	for range 2 {
+		if got, err := db.FinishGame(t.Context(), g); err != nil || got != want {
+			t.Errorf("FinishGame = %+v, %v; want %+v", got, err, want)
+		}
+	}
+	wantRating(t, db, u, 1200)
+	wantRating(t, db, computer, 1200)
 }
 
 func TestFinishGameChangesNothingOnFailure(t *testing.T) {
@@ -416,6 +437,73 @@ func TestGamesGoToTheLeastBusyServer(t *testing.T) {
 	claim(b, fifth, store.ErrTooBusy)
 	rdb.ZAdd(ctx, "servers", redis.Z{Member: rdb.ZRange(ctx, "servers", 0, -1).Val()[1], Score: 1})
 	claim(b, fifth, nil)
+}
+
+func TestComputerPlaysManyGamesAtOnce(t *testing.T) {
+	live, rdb := server(t)
+	ctx := t.Context()
+	level, _ := bot.ByName("easy")
+	first, second := liveGame("ann", level.UserID), liveGame(level.UserID, "ben")
+	for _, g := range []store.LiveGame{first, second} {
+		if err := live.StartGame(ctx, g, store.FromComputer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := live.StartGame(ctx, liveGame("ann", level.UserID), store.FromComputer); !errors.Is(err, store.ErrPlaying) {
+		t.Errorf("second game for ann: got %v, want ErrPlaying", err)
+	}
+	if err := live.EndGame(ctx, first.ID, "ann", level.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := live.UserGame(ctx, "ben"); id != second.ID {
+		t.Errorf("ben's game is %q, want %q", id, second.ID)
+	}
+	if err := live.EndGame(ctx, second.ID, level.UserID, "ben"); err != nil {
+		t.Fatal(err)
+	}
+	if n := rdb.DBSize(ctx).Val(); n != 0 {
+		t.Errorf("%d keys left: %v", n, rdb.Keys(ctx, "*").Val())
+	}
+}
+
+func TestEngineJobs(t *testing.T) {
+	live, _ := server(t)
+	ctx := t.Context()
+	level, _ := bot.ByName("easy")
+	g := liveGame("ann", level.UserID)
+	g.Position.Moves = []string{"e2e4"}
+	if err := live.StartGame(ctx, g, store.FromComputer); err != nil {
+		t.Fatal(err)
+	}
+	old := store.EngineJob{GameID: g.ID, UserID: level.UserID, Moves: []string{}}
+	job := store.EngineJob{GameID: g.ID, UserID: level.UserID, Moves: g.Position.Moves}
+	over := store.EngineJob{GameID: "over", UserID: level.UserID, Moves: g.Position.Moves}
+	for _, j := range []store.EngineJob{old, job, over, job, old} {
+		if err := live.PushJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := live.PendingJobs(ctx); err != nil || n != 3 {
+		t.Errorf("PendingJobs = %d, %v; want 3 without the repeated ones", n, err)
+	}
+	for _, want := range []struct {
+		job store.EngineJob
+		ok  bool
+	}{{old, false}, {job, true}, {over, false}, {store.EngineJob{}, false}} {
+		if got, ok, err := live.NextJob(ctx); err != nil || ok != want.ok || !reflect.DeepEqual(got, want.job) {
+			t.Errorf("NextJob = %+v, %v, %v; want %+v, %v", got, ok, err, want.job, want.ok)
+		}
+	}
+
+	if on, err := live.EngineAlive(ctx); err != nil || on {
+		t.Errorf("EngineAlive = %v, %v without a worker", on, err)
+	}
+	if err := live.EngineBeat(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := live.EngineAlive(ctx); err != nil || !on {
+		t.Errorf("EngineAlive = %v, %v with a worker", on, err)
+	}
 }
 
 func TestRenewingIsAHeartbeat(t *testing.T) {

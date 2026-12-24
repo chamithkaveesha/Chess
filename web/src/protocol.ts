@@ -6,7 +6,11 @@ export interface User {
   id: string
   name: string
   rating: number
+  /** The computer: its rating says nothing, and the game is unrated. */
+  computer?: boolean
 }
+
+export type Level = 'easy' | 'medium' | 'hard'
 
 export interface Position {
   game_id: string
@@ -39,5 +43,6 @@ export type ClientMessage =
   | { type: 'cancel_find'; tc: string }
   | { type: 'create_game'; tc: string }
   | { type: 'join_game'; game_id: string }
+  | { type: 'play_computer'; tc: string; level: Level }
   | { type: 'move'; game_id: string; ply: number; uci: string }
   | { type: 'resign'; game_id: string }
