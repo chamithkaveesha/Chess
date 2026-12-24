@@ -5,6 +5,7 @@
 #   docker build --target server        -t chess-server .
 #   docker build --target engine-worker -t chess-engine-worker .
 #   docker build --target web           -t chess-web .
+#   docker build --target migrate       -t chess-migrate .
 # The build stage runs on the host's platform and cross-compiles, so
 # multi-arch builds (amd64 + arm64) with docker buildx stay fast.
 
@@ -33,6 +34,10 @@ RUN npm run build
 FROM nginx:1.30-alpine AS web
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=web-build /web/dist /usr/share/nginx/html
+
+# Migrations: the tool together with our SQL files.
+FROM migrate/migrate:v4.20.1 AS migrate
+COPY migrations /migrations
 
 # Engine worker: needs a Stockfish binary next to it.
 FROM debian:trixie-slim AS engine-worker

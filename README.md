@@ -2,7 +2,7 @@
 
 A real-time multiplayer chess server in Go. The server validates every move and owns both clocks. Players are matched by Elo, can reconnect mid-game, and play across horizontally scaled instances that coordinate through Redis pub/sub. A game survives the loss of the instance that owns it. Play-vs-computer runs on a pool of Stockfish workers.
 
-> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Prometheus and Grafana show it live. You can also play Stockfish at three levels. Kubernetes is not built yet.
+> **Status:** in progress. Players are matched by rating or share a link, and play rated 5+0 games. Three servers run behind Nginx, and players on different servers can play each other. If a server stops or dies, another one takes over its games, and nobody loses time on the clock to the outage. Prometheus and Grafana show it live. You can also play Stockfish at three levels. All of it also runs on Kubernetes with a Helm chart.
 
 ## Run it
 
@@ -61,7 +61,36 @@ Every server reports its own numbers on `/metrics`, and Prometheus collects them
 | `chess_engine_jobs_pending` | Moves of the computer waiting for an engine worker |
 | `chess_failovers_total`, `chess_failover_seconds` | Games taken over from a crashed server, and the time since its last heartbeat |
 
-The Grafana dashboard is [deploy/grafana/chess.json](deploy/grafana/chess.json). Changes made in the browser are not kept: export the dashboard and save it to that file. Counts over a time range are estimates, and a server that crashes takes the last few seconds of its numbers with it.
+The Grafana dashboard is [dashboard.json](deploy/helm/chess/files/dashboard.json); Docker Compose and the Helm chart share it. Changes made in the browser are not kept: export the dashboard and save it to that file. Counts over a time range are estimates, and a server that crashes takes the last few seconds of its numbers with it.
+
+## Kubernetes
+
+The chart in [deploy/helm/chess](deploy/helm/chess) runs the same parts as Docker Compose. To try it on your own computer you need Docker, kubectl, [Helm](https://helm.sh/docs/intro/install/) and [k3d](https://k3d.io/stable/#installation), which runs a small cluster inside Docker:
+
+```sh
+k3d cluster create chess -p "127.0.0.1:8081:80@loadbalancer"
+helm install chess deploy/helm/chess --wait
+```
+
+Open <http://localhost:8081>. The first start downloads the images, which takes a few minutes. For the dashboard, run `kubectl port-forward svc/chess-grafana 3001:3000` and open <http://localhost:3001>.
+
+To run your own code instead of the published images:
+
+```sh
+docker compose build
+k3d image import -c chess chess-server chess-engine-worker chess-web chess-migrate
+helm upgrade --install chess deploy/helm/chess --set image.prefix=chess- --wait
+```
+
+- **Updates** replace one server at a time. Each hands its games over before it stops, so games go on. Players of that server reconnect.
+- **More servers:** `helm upgrade chess deploy/helm/chess --set server.replicas=5`. New games go to the new servers first.
+- **If Redis restarts,** the games go on: their positions are on disk. Only a crash of the whole machine can lose moves, those of the last second.
+- **Passwords** are made up at the first install. They and the databases survive `helm uninstall`.
+- PostgreSQL and Redis run as single copies, which is fine for a demo. For real use, take managed ones.
+
+`k3d cluster delete chess` removes everything, the data included.
+
+GitHub Actions publishes the images to GitHub's registry after every commit on `main` that passes CI, tagged `latest` and with the commit. Kubernetes does not notice a new `latest`, so update with `--set image.tag=<commit>`.
 
 ## Develop
 
@@ -90,8 +119,8 @@ Settings come from environment variables; see [.env.example](.env.example).
 | `internal/…` | `auth`, `matchmaking`, `ownership`, `ws`, `engine`, `metrics`, `config` |
 | `migrations/` | SQL schema (golang-migrate) |
 | `web/` | React + Vite + react-chessboard client |
-| `deploy/` | Docker Compose, Helm chart, Grafana dashboards |
+| `deploy/` | Docker Compose, Helm chart, Grafana dashboard |
 
-## Stack (planned; some parts are not built yet)
+## Stack
 
 Go · coder/websocket · notnil/chess · Redis (go-redis) · PostgreSQL (pgx, golang-migrate) · Prometheus · Grafana · Stockfish (UCI) · React + Vite · Docker · Kubernetes + Helm · GitHub Actions

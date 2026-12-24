@@ -1,0 +1,28 @@
+image:
+  # Followed by server, engine-worker, web or migrate.
+  prefix: ghcr.io/chamithkaveesha/chess-
+  # release.yml also tags every image with its commit. Use that to upgrade:
+  # Kubernetes does not notice when "latest" has changed.
+  tag: latest
+
+server:
+  replicas: 3
+  logLevel: info
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: "1", memory: 256Mi }
+
+engineWorker:
+  replicas: 2
+  logLevel: info
+  resources: # Stockfish uses one thread
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+ingress:
+  className: "" # the cluster's default
+  host: "" # any
+
+storage:
+  postgres: 1Gi
+  redis: 1Gi

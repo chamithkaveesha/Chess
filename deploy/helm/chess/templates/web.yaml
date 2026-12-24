@@ -1,0 +1,84 @@
+# Only the files of the web client. The Ingress does the rest of what Nginx does
+# in Docker Compose.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-web
+  labels: {{- include "chess.labels" (list . "web") | nindent 4 }}
+data:
+  default.conf: |
+    server {
+        listen 80;
+        root /usr/share/nginx/html;
+
+        # File names in assets/ change with their content.
+        location /assets/ {
+            add_header Cache-Control "public, max-age=31536000, immutable";
+        }
+
+        location / {
+            add_header Cache-Control "no-cache";
+            try_files $uri /index.html;
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-web
+  labels: {{- include "chess.labels" (list . "web") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "chess.selector" (list . "web") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "chess.labels" (list . "web") | nindent 8 }}
+    spec:
+      containers:
+        - name: web
+          {{- include "chess.image" (list . "web") | nindent 10 }}
+          ports:
+            - { name: http, containerPort: 80 }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/nginx/conf.d }
+      volumes:
+        - name: config
+          configMap: { name: {{ .Release.Name }}-web }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-web
+  labels: {{- include "chess.labels" (list . "web") | nindent 4 }}
+spec:
+  selector: {{- include "chess.selector" (list . "web") | nindent 4 }}
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "chess.labels" (list . "web") | nindent 4 }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  rules:
+    - {{- with .Values.ingress.host }}
+      host: {{ . }}
+      {{- end }}
+      http:
+        paths:
+          {{- range $path, $service := dict "/api" "server" "/ws" "server" "/" "web" }}
+          - path: {{ $path }}
+            pathType: Prefix
+            backend:
+              service: { name: {{ $.Release.Name }}-{{ $service }}, port: { name: http } }
+          {{- end }}

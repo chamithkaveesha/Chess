@@ -1,0 +1,64 @@
+# One small instance each, without backups or a standby. A real deployment
+# would use managed databases.
+{{- range $db := list
+  (dict "name" "postgres" "image" "postgres:17-alpine" "port" 5432 "mount" "/var/lib/postgresql/data" "ready" (list "pg_isready" "-h" "127.0.0.1" "-U" "chess" "-d" "chess"))
+  (dict "name" "redis" "image" "redis:8-alpine" "port" 6379 "mount" "/data" "ready" (list "redis-cli" "ping")) }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $.Release.Name }}-{{ $db.name }}
+  labels: {{- include "chess.labels" (list $ $db.name) | nindent 4 }}
+spec:
+  serviceName: {{ $.Release.Name }}-{{ $db.name }}
+  replicas: 1
+  selector:
+    matchLabels: {{- include "chess.selector" (list $ $db.name) | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "chess.labels" (list $ $db.name) | nindent 8 }}
+    spec:
+      containers:
+        - name: {{ $db.name }}
+          image: {{ $db.image }}
+          {{- if eq $db.name "redis" }}
+          # Running games are only here, so write them to disk every second.
+          args: [redis-server, --appendonly, "yes"]
+          {{- else }}
+          env:
+            - { name: POSTGRES_USER, value: chess }
+            - { name: POSTGRES_DB, value: chess }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $.Release.Name }}-secrets, key: postgres-password }
+            - { name: PGDATA, value: {{ $db.mount }}/pgdata }
+          {{- end }}
+          ports:
+            - { name: {{ $db.name }}, containerPort: {{ $db.port }} }
+          readinessProbe:
+            exec: { command: {{ toJson $db.ready }} }
+            periodSeconds: 3
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: {{ $db.mount }} }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: {{ get $.Values.storage $db.name }} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-{{ $db.name }}
+  labels: {{- include "chess.labels" (list $ $db.name) | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: {{- include "chess.selector" (list $ $db.name) | nindent 4 }}
+  ports:
+    - { name: {{ $db.name }}, port: {{ $db.port }} }
+{{- end }}
