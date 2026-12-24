@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react'
-import type { User } from './protocol'
+import type { RatingChange, User } from './protocol'
 
 interface Props {
   user: User
+  /** Set when the game is over. */
+  change?: RatingChange
   /** Time left when the server last told us, and when that was. */
   ms: number
   receivedAt: number
   running: boolean
 }
 
-export function PlayerBar({ user, ms, receivedAt, running }: Props) {
+export function PlayerBar({ user, change, ms, receivedAt, running }: Props) {
   // Only for display: the server owns the clocks and corrects this one with
   // every message.
   const [now, setNow] = useState(receivedAt)
@@ -23,11 +25,17 @@ export function PlayerBar({ user, ms, receivedAt, running }: Props) {
   return (
     <div className="player">
       <span>
-        {user.name} <small>({user.rating})</small>
+        {user.name} <small>({change ? formatChange(change) : user.rating})</small>
       </span>
       <span className={running ? 'clock running' : 'clock'}>{formatClock(left)}</span>
     </div>
   )
+}
+
+/** "1200 → 1216, +16" */
+function formatChange({ before, after }: RatingChange): string {
+  const diff = after - before
+  return `${before} → ${after}, ${diff < 0 ? '−' : '+'}${Math.abs(diff)}`
 }
 
 /** "4:07", or "0:09.3" in the last 20 seconds. */

@@ -1,6 +1,8 @@
 package ws
 
 import (
+	"errors"
+
 	"github.com/chamithkaveesha/Chess/internal/clock"
 	"github.com/chamithkaveesha/Chess/internal/game"
 	"github.com/chamithkaveesha/Chess/internal/store"
@@ -11,8 +13,8 @@ import (
 type clientMessage struct {
 	Type   string `json:"type"`
 	Token  string `json:"token"`   // hello
-	TC     string `json:"tc"`      // create_game, e.g. "5+0"
-	GameID string `json:"game_id"` // join_game, move
+	TC     string `json:"tc"`      // find_game, cancel_find, create_game; e.g. "5+0"
+	GameID string `json:"game_id"` // join_game, move, resign
 	Ply    int    `json:"ply"`     // move: number of the half-move, from 1
 	UCI    string `json:"uci"`     // move, e.g. "e2e4" or "e7e8q"
 }
@@ -37,6 +39,28 @@ type errorMessage struct {
 	Message string `json:"message"`
 }
 
+// clientError is an error whose text the player may see.
+type clientError struct{ code, message string }
+
+func (e clientError) Error() string { return e.message }
+
+// toClientError hides the details of errors that are not the player's doing.
+func toClientError(err error) clientError {
+	switch {
+	case errors.Is(err, store.ErrPlaying):
+		return clientError{codeAlreadyPlaying, "one of the players is already in a game"}
+	case errors.Is(err, game.ErrIllegalMove):
+		return clientError{codeIllegalMove, err.Error()}
+	case errors.Is(err, game.ErrNotYourTurn):
+		return clientError{codeNotYourTurn, err.Error()}
+	case errors.Is(err, game.ErrWrongPly):
+		return clientError{codeWrongPly, err.Error()}
+	case errors.Is(err, game.ErrGameOver), errors.Is(err, game.ErrNotAPlayer):
+		return clientError{codeGameOver, "you are not playing this game, or it is over"}
+	}
+	return clientError{codeInternal, "something went wrong, try again"}
+}
+
 type userInfo struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -59,6 +83,16 @@ type created struct {
 	Type   string `json:"type"`
 	GameID string `json:"game_id"`
 	TC     string `json:"tc"`
+}
+
+// searching confirms find_game; matched follows when there is an opponent.
+type searching struct {
+	Type string `json:"type"`
+	TC   string `json:"tc"`
+}
+
+type searchCancelled struct {
+	Type string `json:"type"`
 }
 
 type matched struct {
@@ -108,6 +142,18 @@ type gameOver struct {
 	position
 	Result string `json:"result"` // "1-0", "0-1" or "1/2-1/2"
 	Reason string `json:"reason"`
+	// Ratings is missing if the result could not be saved.
+	Ratings *ratingChanges `json:"ratings,omitempty"`
+}
+
+type ratingChanges struct {
+	White ratingChange `json:"white"`
+	Black ratingChange `json:"black"`
+}
+
+type ratingChange struct {
+	Before int `json:"before"`
+	After  int `json:"after"`
 }
 
 func colorName(s clock.Side) string {

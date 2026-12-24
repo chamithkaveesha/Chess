@@ -1,7 +1,7 @@
 # Local stack. Run from the repo root with `docker compose up --build`
 # (the root compose.yaml includes this file).
 #
-# Week 1: one server, Postgres, Redis. Later weeks add 3 server replicas
+# For now: one server, Postgres, Redis. Planned: 3 server replicas
 # behind Nginx, an engine worker, Prometheus and Grafana.
 name: chess
 

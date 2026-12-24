@@ -2,7 +2,7 @@
 // long-running Stockfish process for a move over UCI, and publishes the move
 // on game:{id}:in as the bot player.
 //
-// For now it only connects to Redis and waits; the job loop arrives in week 5.
+// For now it only connects to Redis and waits; the job loop is not built yet.
 package main
 
 import (

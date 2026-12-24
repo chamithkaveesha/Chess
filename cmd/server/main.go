@@ -70,8 +70,11 @@ func run() error {
 	}
 
 	users := store.NewDB(db)
-	hub := ws.NewHub(users, signer)
-	defer hub.Close() // before db closes: it still saves finished games
+	hub := ws.NewHub(users, store.NewLive(rdb), signer)
+	defer hub.Close() // before db and rdb close: it still saves games
+	if err := hub.Start(ctx); err != nil {
+		return err
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/guest", auth.GuestHandler(users, signer))

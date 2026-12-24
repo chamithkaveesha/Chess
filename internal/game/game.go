@@ -3,6 +3,7 @@ package game
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/notnil/chess"
@@ -22,12 +23,16 @@ var (
 // Reasons a game can end.
 const (
 	ReasonCheckmate            = "checkmate"
+	ReasonResign               = "resign"
 	ReasonTimeout              = "timeout"
 	ReasonStalemate            = "stalemate"
 	ReasonInsufficientMaterial = "insufficient_material"
 	ReasonThreefoldRepetition  = "threefold_repetition"
 	ReasonFiftyMoveRule        = "fifty_move_rule"
 )
+
+// StartFEN is the position every game starts from.
+const StartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 // Player is one side of a game.
 type Player struct {
@@ -42,6 +47,14 @@ type Config struct {
 	Black       Player
 	TimeControl string        // as shown to players, e.g. "5+0"
 	Initial     time.Duration // starting time for each side
+	StartedAt   time.Time
+}
+
+// Saved is what it takes to continue a game: see Restore.
+type Saved struct {
+	Moves []string // UCI
+	White time.Duration
+	Black time.Duration
 }
 
 // State is a full snapshot of a game.
@@ -56,61 +69,73 @@ type State struct {
 
 // Result describes a finished game.
 type Result struct {
-	Score     string // "1-0", "0-1" or "1/2-1/2"
-	Reason    string
-	PGN       string
-	StartedAt time.Time
-	EndedAt   time.Time
-}
-
-// Listener receives what happens in a game. The calls come from the actor's
-// goroutine in the order things happened, so they must not block and must not
-// call back into the actor.
-type Listener interface {
-	Moved(uci string, s State)
-	GameOver(s State, r Result)
+	Score   string // "1-0", "0-1" or "1/2-1/2"
+	Reason  string
+	PGN     string
+	EndedAt time.Time
 }
 
 // Actor owns one game. All state is touched only by the goroutine in Run, so
 // moves, timeouts and snapshots can never race.
 type Actor struct {
-	cfg      Config
-	listener Listener
-	cmds     chan func()
-	done     chan struct{}
+	cfg    Config
+	onMove func(uci string, s State)
+	cmds   chan func()
+	done   chan struct{}
 
-	board     *chess.Game
-	clock     clock.Clock
-	startedAt time.Time
-	result    *Result
+	board        *chess.Game
+	clock        clock.Clock
+	white, black time.Duration // time left when Run starts
+	result       *Result
 }
 
 // New prepares a game. Nothing happens until Run is called.
-func New(cfg Config, l Listener) *Actor {
+//
+// onMove is called after every accepted move, from the actor's goroutine and in
+// order. The game waits for it, so it must be quick, and it must not call back
+// into the actor.
+func New(cfg Config, onMove func(uci string, s State)) *Actor {
 	return &Actor{
-		cfg:      cfg,
-		listener: l,
-		cmds:     make(chan func()),
-		done:     make(chan struct{}),
+		cfg:    cfg,
+		onMove: onMove,
+		cmds:   make(chan func()),
+		done:   make(chan struct{}),
+		board:  chess.NewGame(),
+		white:  cfg.Initial,
+		black:  cfg.Initial,
 	}
 }
 
-// Run starts White's clock and plays the game until it ends or ctx is
-// cancelled. The result is nil if the game did not finish.
-func (a *Actor) Run(ctx context.Context) *Result {
+// Restore prepares a saved game. The clocks do not run until Run is called, so
+// nobody is charged for the time in between.
+func Restore(cfg Config, saved Saved, onMove func(uci string, s State)) (*Actor, error) {
+	a := New(cfg, onMove)
+	a.white, a.black = saved.White, saved.Black
+	for i, uci := range saved.Moves {
+		if err := a.play(uci); err != nil {
+			return nil, fmt.Errorf("restore game %s: move %d (%s): %w", cfg.ID, i+1, uci, err)
+		}
+	}
+	return a, nil
+}
+
+// Run starts the clock of the side to move and plays the game until it ends or
+// ctx is cancelled. It returns the last position; the result is nil if the game
+// did not finish.
+func (a *Actor) Run(ctx context.Context) (State, *Result) {
 	defer close(a.done)
 
-	a.startedAt = time.Now()
-	a.board = chess.NewGame()
-	a.clock = clock.New(a.cfg.Initial, a.startedAt)
+	now := time.Now()
+	a.clock = clock.Resume(a.white, a.black, a.turn(), now)
+	a.finishIfDecided(now) // a restored game may already be over
 
-	flag := time.NewTimer(a.cfg.Initial)
+	flag := time.NewTimer(a.clock.Left(a.turn(), now))
 	defer flag.Stop()
 
 	for a.result == nil {
 		select {
 		case <-ctx.Done():
-			return nil
+			return a.state(time.Now()), nil
 		case cmd := <-a.cmds:
 			cmd()
 		case <-flag.C:
@@ -120,7 +145,7 @@ func (a *Actor) Run(ctx context.Context) *Result {
 		}
 		flag.Reset(a.clock.Left(a.turn(), time.Now()))
 	}
-	return a.result
+	return a.state(a.result.EndedAt), a.result
 }
 
 // Move plays a move for a player. ply is the number of the half-move being
@@ -134,8 +159,17 @@ func (a *Actor) Move(ctx context.Context, playerID string, ply int, uci string) 
 	return moveErr
 }
 
+// Resign ends the game: the player loses.
+func (a *Actor) Resign(ctx context.Context, playerID string) error {
+	var resignErr error
+	if err := a.do(ctx, func() { resignErr = a.resign(playerID) }); err != nil {
+		return err
+	}
+	return resignErr
+}
+
 // Sync calls f with a snapshot from the actor's goroutine, so f is ordered
-// with the Listener calls and follows the same rules.
+// with the onMove calls and follows the same rules.
 func (a *Actor) Sync(ctx context.Context, f func(State)) error {
 	return a.do(ctx, func() { f(a.state(time.Now())) })
 }
@@ -156,15 +190,9 @@ func (a *Actor) do(ctx context.Context, f func()) error {
 
 func (a *Actor) move(playerID string, ply int, uci string) error {
 	now := time.Now()
-
-	var side clock.Side
-	switch playerID {
-	case a.cfg.White.ID:
-		side = clock.White
-	case a.cfg.Black.ID:
-		side = clock.Black
-	default:
-		return ErrNotAPlayer
+	side, err := a.side(playerID)
+	if err != nil {
+		return err
 	}
 
 	played := len(a.board.Moves())
@@ -183,6 +211,17 @@ func (a *Actor) move(playerID string, ply int, uci string) error {
 		return nil
 	}
 
+	if err := a.play(uci); err != nil {
+		return err
+	}
+	a.clock.Press(now)
+	a.onMove(uci, a.state(now))
+	a.finishIfDecided(now)
+	return nil
+}
+
+// play makes a move on the board and applies the draw rules.
+func (a *Actor) play(uci string) error {
 	m, err := chess.UCINotation{}.Decode(a.board.Position(), uci)
 	if err != nil {
 		return ErrIllegalMove
@@ -190,14 +229,43 @@ func (a *Actor) move(playerID string, ply int, uci string) error {
 	if err := a.board.Move(m); err != nil {
 		return ErrIllegalMove
 	}
-	a.clock.Press(now)
 	a.claimDraw()
+	return nil
+}
 
-	a.listener.Moved(m.String(), a.state(now))
+func (a *Actor) resign(playerID string) error {
+	now := time.Now()
+	side, err := a.side(playerID)
+	if err != nil {
+		return err
+	}
+	if a.clock.Flagged(now) {
+		a.timeout(now)
+		return nil
+	}
+	loser := chess.White
+	if side == clock.Black {
+		loser = chess.Black
+	}
+	a.board.Resign(loser)
+	a.finish(now, ReasonResign)
+	return nil
+}
+
+func (a *Actor) side(playerID string) (clock.Side, error) {
+	switch playerID {
+	case a.cfg.White.ID:
+		return clock.White, nil
+	case a.cfg.Black.ID:
+		return clock.Black, nil
+	}
+	return 0, ErrNotAPlayer
+}
+
+func (a *Actor) finishIfDecided(now time.Time) {
 	if a.board.Outcome() != chess.NoOutcome {
 		a.finish(now, reasons[a.board.Method()])
 	}
-	return nil
 }
 
 // claimDraw ends the game on threefold repetition and the fifty-move rule.
@@ -229,8 +297,8 @@ func (a *Actor) timeout(now time.Time) {
 func (a *Actor) finish(now time.Time, reason string) {
 	score := a.board.Outcome().String()
 	for _, tag := range [][2]string{
-		{"Event", "Casual game"},
-		{"Date", a.startedAt.UTC().Format("2006.01.02")},
+		{"Event", "Rated game"},
+		{"Date", a.cfg.StartedAt.UTC().Format("2006.01.02")},
 		{"White", a.cfg.White.Name},
 		{"Black", a.cfg.Black.Name},
 		{"Result", score},
@@ -240,13 +308,11 @@ func (a *Actor) finish(now time.Time, reason string) {
 		a.board.AddTagPair(tag[0], tag[1])
 	}
 	a.result = &Result{
-		Score:     score,
-		Reason:    reason,
-		PGN:       a.board.String(),
-		StartedAt: a.startedAt,
-		EndedAt:   now,
+		Score:   score,
+		Reason:  reason,
+		PGN:     a.board.String(),
+		EndedAt: now,
 	}
-	a.listener.GameOver(a.state(now), *a.result)
 }
 
 func (a *Actor) state(now time.Time) State {

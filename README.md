@@ -2,7 +2,7 @@
 
 A real-time multiplayer chess server in Go. The server validates every move and owns both clocks. Players are matched by Elo, can reconnect mid-game, and play across horizontally scaled instances that coordinate through Redis pub/sub. A game survives the loss of the instance that owns it. Play-vs-computer runs on a pool of Stockfish workers.
 
-> **Status:** week 1 of 5. Two players can play a full 5+0 game on one server by sharing a link. The server checks every move, runs both clocks and saves finished games. Matchmaking, ratings, multiple instances and the bot are not built yet, and a running game is lost if the server restarts.
+> **Status:** in progress. On one server, players are matched by rating or share a link, and play rated 5+0 games. The server checks every move and runs both clocks. Running games are kept in Redis, so players can reconnect, and games continue after a server restart. Multiple instances, failover and the bot are not built yet; until then, run only one server per Redis.
 
 ## Run it
 
@@ -16,7 +16,7 @@ This starts PostgreSQL, Redis, the database migrations and the game server on <h
 cd web && npm install && npm run dev
 ```
 
-Open <http://localhost:5173>, create a game and open its link in a private window or another browser to play both sides.
+Open <http://localhost:5173> in two different browsers (or one normal and one private window) and click **Find a 5-minute game** in both.
 
 ## Develop
 
@@ -26,7 +26,8 @@ Needs Go 1.27+, Node 24+ and Docker.
 docker compose up -d postgres redis migrate   # dependencies only
 go run ./cmd/server                           # server on :8080
 cd web && npm install && npm run dev          # client on :5173, proxies /api and /ws to :8080
-go test -race ./...                           # tests (-race needs a C compiler; CI runs it on Linux)
+go test ./...                                 # all tests; needs Docker for real Postgres and Redis
+go test -short ./...                          # unit tests only, no Docker
 ```
 
 Settings come from environment variables; see [.env.example](.env.example).
@@ -39,11 +40,12 @@ Settings come from environment variables; see [.env.example](.env.example).
 | `cmd/engine-worker` | Stockfish worker that takes jobs from Redis |
 | `internal/game`, `clock`, `rating` | Core rules, clocks and Elo. No Redis or network code, so they can be unit tested on their own |
 | `internal/store` | All Redis and PostgreSQL access |
+| `internal/testenv` | PostgreSQL and Redis in Docker for the integration tests |
 | `internal/…` | `auth`, `matchmaking`, `ownership`, `ws`, `engine`, `metrics`, `config` |
 | `migrations/` | SQL schema (golang-migrate) |
 | `web/` | React + Vite + react-chessboard client |
 | `deploy/` | Docker Compose, Helm chart, Grafana dashboards |
 
-## Stack (planned; some parts land in later weeks)
+## Stack (planned; some parts are not built yet)
 
 Go · coder/websocket · notnil/chess · Redis (go-redis) · PostgreSQL (pgx, golang-migrate) · Prometheus · Grafana · Stockfish (UCI) · React + Vite · Docker · Kubernetes + Helm · GitHub Actions

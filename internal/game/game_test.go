@@ -16,17 +16,23 @@ import (
 type recorder struct {
 	moves []string
 	last  State
+
+	// Written when Run returns. Tests read them through wantOver, which waits.
+	final State
 	over  *Result
 }
 
-func (r *recorder) Moved(uci string, s State) {
+func (r *recorder) moved(uci string, s State) {
 	r.moves = append(r.moves, uci)
 	r.last = s
 }
 
-func (r *recorder) GameOver(s State, res Result) {
-	r.last = s
-	r.over = &res
+var config = Config{
+	ID:          "g",
+	White:       Player{"w", "Alice"},
+	Black:       Player{"b", "Bob"},
+	TimeControl: "5+0",
+	Initial:     5 * time.Minute,
 }
 
 // play runs f against a new 5-minute game on a fake clock.
@@ -34,20 +40,23 @@ func play(t *testing.T, f func(t *testing.T, a *Actor, r *recorder)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		r := &recorder{}
-		a := New(Config{
-			ID:          "g",
-			White:       Player{"w", "Alice"},
-			Black:       Player{"b", "Bob"},
-			TimeControl: "5+0",
-			Initial:     5 * time.Minute,
-		}, r)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		go a.Run(ctx)
-		synctest.Wait()
-		f(t, a, r)
-		synctest.Wait()
+		run(t, New(config, r.moved), r, f)
 	})
+}
+
+// run runs f against an actor. It must be called in a synctest bubble.
+func run(t *testing.T, a *Actor, r *recorder, f func(t *testing.T, a *Actor, r *recorder)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer synctest.Wait()
+	defer cancel()
+	go func() {
+		if s, res := a.Run(ctx); res != nil {
+			r.final, r.over = s, res
+		}
+	}()
+	synctest.Wait()
+	f(t, a, r)
 }
 
 // moves plays a space-separated list of UCI moves, starting after ply played.
@@ -68,6 +77,7 @@ func moves(t *testing.T, a *Actor, played int, list string) {
 func wantOver(t *testing.T, r *recorder, score, reason string) {
 	t.Helper()
 	synctest.Wait()
+	r.last = r.final
 	if r.over == nil {
 		t.Fatalf("game is still running, want %s by %s", score, reason)
 	}
@@ -192,6 +202,7 @@ func TestClockChargesTheMover(t *testing.T) {
 
 func TestTimeoutWithoutAnyMessage(t *testing.T) {
 	play(t, func(t *testing.T, a *Actor, r *recorder) {
+		start := time.Now()
 		time.Sleep(time.Minute)
 		moves(t, a, 0, "e2e4")
 
@@ -204,7 +215,7 @@ func TestTimeoutWithoutAnyMessage(t *testing.T) {
 		if r.last.Black != 0 || r.last.White != 4*time.Minute {
 			t.Errorf("clocks are %v and %v, want 4m0s and 0s", r.last.White, r.last.Black)
 		}
-		if got := r.over.EndedAt.Sub(r.over.StartedAt); got != 6*time.Minute {
+		if got := r.over.EndedAt.Sub(start); got != 6*time.Minute {
 			t.Errorf("game lasted %v, want 6m0s", got)
 		}
 	})
@@ -220,15 +231,92 @@ func TestTimeoutAgainstLoneKingIsADraw(t *testing.T) {
 
 func TestCancelStopsWithoutAResult(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := &recorder{}
-		a := New(Config{Initial: time.Minute}, r)
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if res := a.Run(ctx); res != nil || r.over != nil {
+		a := New(config, nil)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		s, res := a.Run(ctx)
+		if res != nil {
 			t.Errorf("got a result from a cancelled game: %+v", res)
+		}
+		if s.White != 4*time.Minute || s.Black != 5*time.Minute {
+			t.Errorf("clocks are %v and %v, want 4m0s and 5m0s", s.White, s.Black)
 		}
 		if err := a.Sync(t.Context(), func(State) {}); !errors.Is(err, ErrGameOver) {
 			t.Errorf("Sync after the end: got %v, want ErrGameOver", err)
+		}
+	})
+}
+
+func TestResign(t *testing.T) {
+	for player, score := range map[string]string{"w": "0-1", "b": "1-0"} {
+		play(t, func(t *testing.T, a *Actor, r *recorder) {
+			if err := a.Resign(t.Context(), "x"); !errors.Is(err, ErrNotAPlayer) {
+				t.Errorf("stranger resigning: got %v, want ErrNotAPlayer", err)
+			}
+			// Either side can resign, whoever's turn it is.
+			if err := a.Resign(t.Context(), player); err != nil {
+				t.Fatal(err)
+			}
+			wantOver(t, r, score, ReasonResign)
+		})
+	}
+}
+
+func TestRestore(t *testing.T) {
+	saved := func(moves string) Saved {
+		return Saved{Moves: strings.Fields(moves), White: time.Minute, Black: 2 * time.Minute}
+	}
+
+	t.Run("continues with the saved clocks", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := &recorder{}
+			a, err := Restore(config, saved("e2e4"), r.moved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Hour) // nobody is charged before Run
+			run(t, a, r, func(t *testing.T, a *Actor, r *recorder) {
+				time.Sleep(30 * time.Second)
+				moves(t, a, 1, "e7e5")
+				if r.last.White != time.Minute || r.last.Black != 90*time.Second || r.last.Ply != 2 {
+					t.Errorf("unexpected state %+v", r.last)
+				}
+				time.Sleep(time.Minute)
+				wantOver(t, r, "0-1", ReasonTimeout)
+			})
+		})
+	})
+
+	t.Run("remembers repeated positions", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := &recorder{}
+			a, err := Restore(config, saved("g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1"), r.moved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, a, r, func(t *testing.T, a *Actor, r *recorder) {
+				moves(t, a, 7, "f6g8")
+				wantOver(t, r, "1/2-1/2", ReasonThreefoldRepetition)
+			})
+		})
+	})
+
+	t.Run("finishes a game that was already decided", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := &recorder{}
+			a, err := Restore(config, saved("f2f3 e7e5 g2g4 d8h4"), r.moved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, a, r, func(t *testing.T, _ *Actor, r *recorder) {
+				wantOver(t, r, "0-1", ReasonCheckmate)
+			})
+		})
+	})
+
+	t.Run("rejects a broken record", func(t *testing.T) {
+		if _, err := Restore(config, saved("e2e5"), nil); !errors.Is(err, ErrIllegalMove) {
+			t.Errorf("got %v, want ErrIllegalMove", err)
 		}
 	})
 }

@@ -3,59 +3,75 @@ package ws
 import (
 	"context"
 	"net/http/httptest"
+	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/chamithkaveesha/Chess/internal/auth"
 	"github.com/chamithkaveesha/Chess/internal/store"
+	"github.com/chamithkaveesha/Chess/internal/testenv"
 )
 
-type fakeStore struct {
-	mu    sync.Mutex
-	saved []store.FinishedGame
-}
-
-func (f *fakeStore) GetUser(_ context.Context, id string) (store.User, error) {
-	if id == "deleted" {
-		return store.User{}, store.ErrNotFound
-	}
-	return store.User{ID: id, Name: "Name-" + id, Rating: 1200}, nil
-}
-
-func (f *fakeStore) SaveGame(_ context.Context, g store.FinishedGame) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.saved = append(f.saved, g)
-	return nil
-}
+func TestMain(m *testing.M) { os.Exit(testenv.Main(m)) }
 
 type env struct {
 	t      *testing.T
 	hub    *Hub
-	store  *fakeStore
+	db     *store.DB
+	live   *store.Live
+	rdb    *redis.Client
 	signer *auth.Signer
-	url    string
+	srv    *httptest.Server
+	users  map[string]store.User // by the short name used in the test
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWith(t, 5*time.Minute) }
+
+func newEnvWith(t *testing.T, initial time.Duration) *env {
 	t.Helper()
+	db, live, rdb := testenv.Open(t)
 	signer, err := auth.NewSigner(strings.Repeat("s", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := &fakeStore{}
-	hub := NewHub(st, signer)
-	srv := httptest.NewServer(hub)
-	t.Cleanup(func() {
-		hub.Close()
-		srv.Close()
-	})
-	return &env{t: t, hub: hub, store: st, signer: signer, url: srv.URL}
+	e := &env{t: t, db: db, live: live, rdb: rdb, signer: signer, users: map[string]store.User{}}
+	e.startServer(initial)
+	t.Cleanup(e.stopServer)
+	return e
+}
+
+func (e *env) startServer(initial time.Duration) {
+	e.t.Helper()
+	e.hub = NewHub(e.db, e.live, e.signer)
+	e.hub.timeControls["5+0"] = initial
+	if err := e.hub.Start(e.t.Context()); err != nil {
+		e.t.Fatal(err)
+	}
+	e.srv = httptest.NewServer(e.hub)
+}
+
+func (e *env) stopServer() {
+	e.hub.Close()
+	e.srv.Close()
+}
+
+// user returns the user for a short name, creating them on first use.
+func (e *env) user(name string) store.User {
+	e.t.Helper()
+	u, ok := e.users[name]
+	if !ok {
+		var err error
+		if u, err = e.db.CreateUser(e.t.Context(), name+"-"+newUUID()); err != nil {
+			e.t.Fatal(err)
+		}
+		e.users[name] = u
+	}
+	return u
 }
 
 type msg = map[string]any
@@ -67,7 +83,7 @@ type client struct {
 
 func (e *env) dial() *client {
 	e.t.Helper()
-	conn, _, err := websocket.Dial(e.t.Context(), e.url, nil)
+	conn, _, err := websocket.Dial(e.t.Context(), e.srv.URL, nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -79,7 +95,7 @@ func (e *env) dial() *client {
 func (e *env) login(user string) (*client, msg) {
 	e.t.Helper()
 	c := e.dial()
-	c.send(msg{"type": "hello", "token": e.signer.Sign(user)})
+	c.send(msg{"type": "hello", "token": e.signer.Sign(e.user(user).ID)})
 	return c, c.want("welcome")
 }
 
@@ -125,7 +141,7 @@ func (e *env) startGame() (white, black *client, id string) {
 	if a["color"] == b["color"] {
 		e.t.Fatalf("both players are %v", a["color"])
 	}
-	if opp := a["opponent"].(msg)["name"]; opp != "Name-bob" {
+	if opp := a["opponent"].(msg)["name"]; opp != e.user("bob").Name {
 		e.t.Errorf("alice's opponent is %v", opp)
 	}
 	alice.want("state")
@@ -153,21 +169,31 @@ func TestFullGame(t *testing.T) {
 		}
 	}
 	for _, c := range []*client{white, black} {
-		if m := c.want("game_over"); m["result"] != "0-1" || m["reason"] != "checkmate" {
+		m := c.want("game_over")
+		if m["result"] != "0-1" || m["reason"] != "checkmate" {
 			t.Fatalf("got %v, want 0-1 by checkmate", m)
 		}
+		wantRatings(t, m, 1184, 1216)
 	}
 
-	// Both players are free again.
+	// Both players are free again, and the new ratings are stored.
+	total := 0
+	for _, name := range []string{"alice", "bob"} {
+		_, welcome := e.login(name)
+		r := welcome["user"].(msg)["rating"].(float64)
+		if r != 1184 && r != 1216 {
+			t.Errorf("%s has rating %v", name, r)
+		}
+		total += int(r)
+	}
+	if total != 2400 {
+		t.Errorf("the ratings add up to %d, want 2400", total)
+	}
 	white.send(msg{"type": "create_game", "tc": "5+0"})
 	white.want("created")
 
-	e.hub.Close() // waits for the save
-	if len(e.store.saved) != 1 {
-		t.Fatalf("%d games saved, want 1", len(e.store.saved))
-	}
-	if g := e.store.saved[0]; g.ID != id || g.Result != "0-1" || !strings.Contains(g.PGN, "Qh4#") {
-		t.Errorf("unexpected saved game %+v", g)
+	if n := e.rdb.Exists(t.Context(), "game:"+id).Val(); n != 0 {
+		t.Error("the finished game is still in Redis")
 	}
 }
 
@@ -188,8 +214,7 @@ func TestRejectedMovesReachOnlyTheSender(t *testing.T) {
 }
 
 func TestTimeout(t *testing.T) {
-	e := newEnv(t)
-	e.hub.timeControls["5+0"] = 200 * time.Millisecond
+	e := newEnvWith(t, 200*time.Millisecond)
 	white, black, _ := e.startGame()
 	for _, c := range []*client{white, black} {
 		m := c.want("game_over")
@@ -254,10 +279,7 @@ func TestInvites(t *testing.T) {
 func (e *env) waitOffline(user string) {
 	e.t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		e.hub.mu.Lock()
-		n := len(e.hub.sessions[user])
-		e.hub.mu.Unlock()
-		if n == 0 {
+		if !e.hub.connected(e.user(user).ID) {
 			return
 		}
 	}
@@ -273,7 +295,7 @@ func TestHelloIsRequired(t *testing.T) {
 	}{
 		{"no hello", msg{"type": "create_game", "tc": "5+0"}, "bad_message"},
 		{"forged token", msg{"type": "hello", "token": "alice.AAAA"}, "bad_token"},
-		{"deleted user", msg{"type": "hello", "token": e.signer.Sign("deleted")}, "bad_token"},
+		{"deleted user", msg{"type": "hello", "token": e.signer.Sign(newUUID())}, "bad_token"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -303,10 +325,139 @@ func TestMalformedMessageKeepsTheConnection(t *testing.T) {
 // A player may think for longer than the write timeout. Messages sent after
 // the pause must still arrive.
 func TestQuietConnectionStaysUsable(t *testing.T) {
-	t.Parallel()
 	e := newEnv(t)
 	c, _ := e.login("alice")
 	time.Sleep(writeTimeout + 500*time.Millisecond)
 	c.send(msg{"type": "create_game", "tc": "5+0"})
 	c.want("created")
+}
+
+func wantRatings(t *testing.T, over msg, white, black float64) {
+	t.Helper()
+	r, ok := over["ratings"].(msg)
+	if !ok {
+		t.Fatalf("no ratings in %v", over)
+	}
+	if w, b := r["white"].(msg)["after"], r["black"].(msg)["after"]; w != white || b != black {
+		t.Errorf("new ratings are %v and %v, want %v and %v", w, b, white, black)
+	}
+}
+
+func TestMatchmaking(t *testing.T) {
+	e := newEnv(t)
+	alice, _ := e.login("alice")
+	bob, _ := e.login("bob")
+
+	alice.send(msg{"type": "find_game", "tc": "5+0"})
+	alice.want("searching")
+	alice.send(msg{"type": "cancel_find", "tc": "5+0"})
+	alice.want("search_cancelled")
+
+	// Alice has left, so Bob must wait.
+	bob.send(msg{"type": "find_game", "tc": "5+0"})
+	bob.want("searching")
+	time.Sleep(700 * time.Millisecond) // more than one round of the matcher
+	alice.send(msg{"type": "find_game", "tc": "5+0"})
+	alice.want("searching")
+
+	a, b := alice.want("matched"), bob.want("matched")
+	if a["game_id"] != b["game_id"] || a["color"] == b["color"] {
+		t.Fatalf("players were matched differently: %v and %v", a, b)
+	}
+	alice.want("state")
+	bob.want("state")
+	alice.send(msg{"type": "find_game", "tc": "5+0"})
+	alice.wantError("already_playing")
+}
+
+func TestMatchmakingSkipsPlayersWhoLeft(t *testing.T) {
+	e := newEnv(t)
+	gone, _ := e.login("gone")
+	gone.send(msg{"type": "find_game", "tc": "5+0"})
+	gone.want("searching")
+	_ = gone.conn.Close(websocket.StatusNormalClosure, "")
+	e.waitOffline("gone")
+
+	alice, _ := e.login("alice")
+	alice.send(msg{"type": "find_game", "tc": "5+0"})
+	alice.want("searching")
+	time.Sleep(700 * time.Millisecond)
+	bob, _ := e.login("bob")
+	bob.send(msg{"type": "find_game", "tc": "5+0"})
+	bob.want("searching")
+	if m := alice.want("matched"); m["opponent"].(msg)["name"] != e.user("bob").Name {
+		t.Errorf("alice was matched with %v, want bob", m["opponent"])
+	}
+}
+
+func TestResign(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	black.send(msg{"type": "resign", "game_id": id}) // out of turn is fine
+	for _, c := range []*client{white, black} {
+		m := c.want("game_over")
+		if m["result"] != "1-0" || m["reason"] != "resign" {
+			t.Fatalf("got %v, want 1-0 by resign", m)
+		}
+		wantRatings(t, m, 1216, 1184)
+	}
+	black.send(msg{"type": "resign", "game_id": id})
+	black.wantError("game_over")
+}
+
+func TestStrangersCannotTouchAGame(t *testing.T) {
+	e := newEnv(t)
+	_, _, id := e.startGame()
+	eve, _ := e.login("eve")
+	eve.send(msg{"type": "resign", "game_id": id})
+	eve.wantError("game_over")
+	eve.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
+	eve.wantError("game_over")
+}
+
+func TestGameSurvivesARestart(t *testing.T) {
+	e := newEnv(t)
+	white, black, id := e.startGame()
+	white.send(msg{"type": "move", "game_id": id, "ply": 1, "uci": "e2e4"})
+	white.want("moved")
+	black.want("moved")
+
+	time.Sleep(300 * time.Millisecond) // Black is thinking
+	e.stopServer()
+	time.Sleep(500 * time.Millisecond) // nobody pays for the outage
+	e.startServer(5 * time.Minute)
+
+	players := map[string]*client{}
+	for _, name := range []string{"alice", "bob"} {
+		c, welcome := e.login(name)
+		if welcome["game_id"] != id {
+			t.Fatalf("%s: welcome has game %v, want %s", name, welcome["game_id"], id)
+		}
+		players[c.want("matched")["color"].(string)] = c
+		m := c.want("state")
+		if m["ply"] != float64(1) || m["turn"] != "black" {
+			t.Errorf("unexpected state %v", m)
+		}
+		if used := 300_000 - m["black_ms"].(float64); used < 300 || used >= 800 {
+			t.Errorf("Black was charged %v ms, want about 300", used)
+		}
+	}
+	players["black"].send(msg{"type": "move", "game_id": id, "ply": 2, "uci": "e7e5"})
+	players["white"].want("moved")
+}
+
+func TestBrokenRecordDoesNotLockPlayersOut(t *testing.T) {
+	e := newEnv(t)
+	_, _, id := e.startGame()
+	e.stopServer()
+	if err := e.rdb.HSet(t.Context(), "game:"+id, "moves", "e2e5").Err(); err != nil {
+		t.Fatal(err)
+	}
+	e.startServer(5 * time.Minute)
+	alice, welcome := e.login("alice")
+	if welcome["game_id"] != nil {
+		t.Errorf("welcome has game %v, want none", welcome["game_id"])
+	}
+	alice.send(msg{"type": "create_game", "tc": "5+0"})
+	alice.want("created")
 }

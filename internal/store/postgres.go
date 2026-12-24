@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/chamithkaveesha/Chess/internal/rating"
 )
 
 var (
@@ -25,17 +27,23 @@ type User struct {
 	Rating int
 }
 
-// FinishedGame is a row of the games table.
+// FinishedGame is a game to store in the games table.
 type FinishedGame struct {
 	ID          string
-	White       User // with the rating before the game
-	Black       User
+	WhiteID     string
+	BlackID     string
 	TimeControl string
 	Result      string
 	Reason      string
 	PGN         string
 	StartedAt   time.Time
 	EndedAt     time.Time
+}
+
+// Ratings are both players' ratings before and after a game.
+type Ratings struct {
+	WhiteBefore, WhiteAfter int
+	BlackBefore, BlackAfter int
 }
 
 // DB runs the PostgreSQL queries.
@@ -76,25 +84,82 @@ func (db *DB) GetUser(ctx context.Context, id string) (User, error) {
 	return u, nil
 }
 
-// SaveGame stores a finished game. Saving the same game again does nothing, so
-// it is safe to retry.
-//
-// Ratings do not change yet: Elo arrives in week 2, and until then the ratings
-// before and after are the same.
-func (db *DB) SaveGame(ctx context.Context, g FinishedGame) error {
-	_, err := db.pool.Exec(ctx, `
+// FinishGame stores a finished game and updates both players' ratings in one
+// transaction. Finishing the same game again changes nothing and returns the
+// stored ratings, so it is safe to retry.
+func (db *DB) FinishGame(ctx context.Context, g FinishedGame) (Ratings, error) {
+	var r Ratings
+	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+		var err error
+		r, err = finishGame(ctx, tx, g)
+		return err
+	})
+	if err != nil {
+		return Ratings{}, fmt.Errorf("finish game: %w", err)
+	}
+	return r, nil
+}
+
+func finishGame(ctx context.Context, tx pgx.Tx, g FinishedGame) (Ratings, error) {
+	var r Ratings
+
+	score, ok := map[string]float64{"1-0": rating.Win, "1/2-1/2": rating.Draw, "0-1": rating.Loss}[g.Result]
+	if !ok {
+		return r, fmt.Errorf("unknown result %q", g.Result)
+	}
+
+	// Lock both players, always in the same order so that two transactions
+	// cannot deadlock. A second attempt for this game waits here, then finds
+	// the row below.
+	rows, err := tx.Query(ctx,
+		`SELECT id::text, rating FROM users WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`,
+		g.WhiteID, g.BlackID)
+	if err != nil {
+		return r, err
+	}
+	ratings := map[string]int{}
+	var id string
+	var current int
+	if _, err := pgx.ForEachRow(rows, []any{&id, &current}, func() error {
+		ratings[id] = current
+		return nil
+	}); err != nil {
+		return r, err
+	}
+	if len(ratings) != 2 {
+		return r, fmt.Errorf("players: %w", ErrNotFound)
+	}
+
+	err = tx.QueryRow(ctx, `
+		SELECT white_rating_before, white_rating_after, black_rating_before, black_rating_after
+		FROM games WHERE id = $1`, g.ID,
+	).Scan(&r.WhiteBefore, &r.WhiteAfter, &r.BlackBefore, &r.BlackAfter)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return r, err // already finished, or a real error
+	}
+
+	r.WhiteBefore, r.BlackBefore = ratings[g.WhiteID], ratings[g.BlackID]
+	r.WhiteAfter, r.BlackAfter = rating.Update(r.WhiteBefore, r.BlackBefore, score)
+
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO games (
 			id, white_id, black_id, time_control, result, reason,
 			white_rating_before, white_rating_after,
 			black_rating_before, black_rating_after,
 			pgn, started_at, ended_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $8, $9, $10, $11)
-		ON CONFLICT (id) DO NOTHING`,
-		g.ID, g.White.ID, g.Black.ID, g.TimeControl, g.Result, g.Reason,
-		g.White.Rating, g.Black.Rating, g.PGN, g.StartedAt, g.EndedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("save game: %w", err)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		g.ID, g.WhiteID, g.BlackID, g.TimeControl, g.Result, g.Reason,
+		r.WhiteBefore, r.WhiteAfter, r.BlackBefore, r.BlackAfter,
+		g.PGN, g.StartedAt, g.EndedAt,
+	); err != nil {
+		return r, err
 	}
-	return nil
+	for id, after := range map[string]int{g.WhiteID: r.WhiteAfter, g.BlackID: r.BlackAfter} {
+		if _, err := tx.Exec(ctx,
+			`UPDATE users SET rating = $2, games_played = games_played + 1 WHERE id = $1`, id, after,
+		); err != nil {
+			return r, err
+		}
+	}
+	return r, nil
 }
