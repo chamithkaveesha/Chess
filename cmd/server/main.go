@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,9 +17,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/chamithkaveesha/Chess/internal/auth"
 	"github.com/chamithkaveesha/Chess/internal/config"
 	"github.com/chamithkaveesha/Chess/internal/metrics"
 	"github.com/chamithkaveesha/Chess/internal/store"
+	"github.com/chamithkaveesha/Chess/internal/ws"
 )
 
 func main() {
@@ -55,7 +59,23 @@ func run() error {
 	}
 	defer func() { _ = rdb.Close() }()
 
+	secret := cfg.AuthSecret
+	if secret == "" {
+		log.Warn("AUTH_SECRET is not set: guest accounts will stop working when the server restarts")
+		secret = rand.Text() + rand.Text()
+	}
+	signer, err := auth.NewSigner(secret)
+	if err != nil {
+		return fmt.Errorf("AUTH_SECRET: %w", err)
+	}
+
+	users := store.NewDB(db)
+	hub := ws.NewHub(users, signer)
+	defer hub.Close() // before db closes: it still saves finished games
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/guest", auth.GuestHandler(users, signer))
+	mux.Handle("GET /ws", hub)
 	mux.HandleFunc("GET /healthz", healthz(db, rdb))
 	mux.Handle("GET /metrics", metrics.Handler())
 

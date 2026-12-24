@@ -1,0 +1,118 @@
+package ws
+
+import (
+	"github.com/chamithkaveesha/Chess/internal/clock"
+	"github.com/chamithkaveesha/Chess/internal/game"
+	"github.com/chamithkaveesha/Chess/internal/store"
+)
+
+// clientMessage holds the fields of every client message; Type says which
+// ones are set.
+type clientMessage struct {
+	Type   string `json:"type"`
+	Token  string `json:"token"`   // hello
+	TC     string `json:"tc"`      // create_game, e.g. "5+0"
+	GameID string `json:"game_id"` // join_game, move
+	Ply    int    `json:"ply"`     // move: number of the half-move, from 1
+	UCI    string `json:"uci"`     // move, e.g. "e2e4" or "e7e8q"
+}
+
+// Error codes sent to clients.
+const (
+	codeBadMessage     = "bad_message"
+	codeBadToken       = "bad_token"
+	codeInternal       = "internal"
+	codeAlreadyPlaying = "already_playing"
+	codeGameNotFound   = "game_not_found"
+	codeOpponentAway   = "opponent_away"
+	codeIllegalMove    = "illegal_move"
+	codeNotYourTurn    = "not_your_turn"
+	codeWrongPly       = "wrong_ply"
+	codeGameOver       = "game_over"
+)
+
+type errorMessage struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type userInfo struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Rating int    `json:"rating"`
+}
+
+func newUserInfo(u store.User) userInfo {
+	return userInfo{ID: u.ID, Name: u.Name, Rating: u.Rating}
+}
+
+// welcome answers hello. If GameID is set, matched and state follow.
+type welcome struct {
+	Type   string   `json:"type"`
+	User   userInfo `json:"user"`
+	GameID string   `json:"game_id,omitempty"`
+}
+
+// created tells a player their game is waiting for an opponent.
+type created struct {
+	Type   string `json:"type"`
+	GameID string `json:"game_id"`
+	TC     string `json:"tc"`
+}
+
+type matched struct {
+	Type     string   `json:"type"`
+	GameID   string   `json:"game_id"`
+	TC       string   `json:"tc"`
+	Color    string   `json:"color"` // the receiving player's: "white" or "black"
+	Opponent userInfo `json:"opponent"`
+}
+
+// position is the part that state, moved and game_over share. The clocks are
+// correct at the moment the server sent them.
+type position struct {
+	GameID  string `json:"game_id"`
+	FEN     string `json:"fen"`
+	Ply     int    `json:"ply"`
+	Turn    string `json:"turn"` // side to move
+	WhiteMS int64  `json:"white_ms"`
+	BlackMS int64  `json:"black_ms"`
+}
+
+func newPosition(gameID string, s game.State) position {
+	return position{
+		GameID:  gameID,
+		FEN:     s.FEN,
+		Ply:     s.Ply,
+		Turn:    colorName(s.Turn),
+		WhiteMS: s.White.Milliseconds(),
+		BlackMS: s.Black.Milliseconds(),
+	}
+}
+
+type state struct {
+	Type string `json:"type"`
+	position
+	Moves []string `json:"moves"`
+}
+
+type moved struct {
+	Type string `json:"type"`
+	position
+	UCI string `json:"uci"`
+}
+
+type gameOver struct {
+	Type string `json:"type"`
+	position
+	Result string `json:"result"` // "1-0", "0-1" or "1/2-1/2"
+	Reason string `json:"reason"`
+}
+
+func colorName(s clock.Side) string {
+	if s == clock.Black {
+		return "black"
+	}
+	return "white"
+}
